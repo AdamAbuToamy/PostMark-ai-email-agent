@@ -42,6 +42,7 @@ services:
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     mem_limit: 96m
+    cpus: 0.5
     pids_limit: 64
     healthcheck:
       test: [CMD, wget, -q, -O, /dev/null, http://127.0.0.1:8080/gateway-health]
