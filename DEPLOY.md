@@ -132,6 +132,21 @@ never prints the password. Recreating the container activates the changed secret
 The browser can save the credential for the HTTPS address. Keep the SSH tunnel
 only when running the one-time Google callback commands below.
 
+Verify the real URL on the host, without exposing the password in terminal
+history or output:
+
+```bash
+python3 scripts/server_https_check.py --url https://SERVER.TAILNET.ts.net
+systemctl is-enabled docker tailscaled
+```
+
+The check validates the real TLS certificate, owner authentication, both account
+APIs and same/cross-origin admission. It refuses redirects and unconfigured URLs
+before sending credentials, and makes no Gmail or model calls. Then open the URL
+on each Tailscale-connected phone/computer to verify that device's DNS/access.
+If needed, `sudo systemctl enable docker tailscaled` enables startup at boot
+without restarting either running service.
+
 References: [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve),
 [Serve CLI and reboot behavior](https://tailscale.com/docs/reference/tailscale-cli/serve).
 
