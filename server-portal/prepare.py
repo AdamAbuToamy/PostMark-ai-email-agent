@@ -17,7 +17,12 @@ def prepare(destination, email_project, origin='http://adamserver'):
         raise ValueError('Existing Email Agent credential is required; no app protection changed')
     if not origin.startswith(('http://', 'https://')) or any(char in origin for char in '\n\r\"'):
         raise ValueError('Invalid portal origin')
+    marker = destination/'.server-portal-owned'
+    if destination.exists() and any(destination.iterdir()) and not marker.is_file():
+        raise ValueError('Destination contains an unknown deployment; preserved unchanged')
     destination.mkdir(mode=0o750, parents=True, exist_ok=True)
+    if not marker.exists():
+        marker.write_text('server-portal-managed-deployment\n')
     if source != destination:
         for item in source.rglob('*'):
             relative = item.relative_to(source)

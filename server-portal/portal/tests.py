@@ -104,3 +104,16 @@ class CentralAuthenticationTests(TestCase):
         with patch('sys.stdin',io.StringIO('twelve-chars\n')):
             call_command('owner_password',stdin=True,stdout=io.StringIO())
         self.user.refresh_from_db();self.assertTrue(self.user.check_password('twelve-chars'))
+
+    def test_preparation_refuses_unknown_existing_deployment(self):
+        import importlib.util
+        script=Path(__file__).resolve().parents[1]/'prepare.py'
+        spec=importlib.util.spec_from_file_location('portal_prepare_test',script)
+        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        email=self.state/'email';(email/'storage/config').mkdir(parents=True)
+        (email/'storage/config/admin-password').write_text('synthetic-machine-key')
+        target=self.state/'another-project';target.mkdir();(target/'keep.txt').write_text('preserve')
+        with self.assertRaisesRegex(ValueError,'unknown deployment'):
+            module.prepare(target,email)
+        self.assertEqual((target/'keep.txt').read_text(),'preserve')
+        self.assertEqual(list(target.iterdir()),[target/'keep.txt'])
