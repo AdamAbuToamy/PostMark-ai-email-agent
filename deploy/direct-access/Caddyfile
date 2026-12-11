@@ -1,0 +1,11 @@
+{
+    admin off
+}
+
+# A public DNS hostname must point directly to this server. No tunnel or VPN.
+{$POSTMARK_HOST} {
+    # Bind explicitly so an existing private listener can remain during rollout.
+    # The preparation command defaults to loopback until a LAN/public IP is set.
+    bind {$POSTMARK_BIND:127.0.0.1}
+    import protected.caddy
+}
