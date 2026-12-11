@@ -28,11 +28,24 @@ def main():
             assert error.code == 401, (path, error.code)
         else:
             raise AssertionError('Unauthenticated route exposed: ' + path)
+    navigation = {'Authorization': 'Basic ' + value, 'Sec-Fetch-Site': 'cross-site',
+                  'Sec-Fetch-Mode': 'navigate', 'Sec-Fetch-Dest': 'document'}
+    with urlopen(Request(base + '/', headers=navigation), timeout=10) as response:
+        assert response.status == 200
+    for mode, destination in (('cors', 'empty'), ('navigate', 'iframe')):
+        request = Request(base + '/', headers={**navigation,
+            'Sec-Fetch-Mode': mode, 'Sec-Fetch-Dest': destination})
+        try:
+            urlopen(request, timeout=5)
+        except HTTPError as error:
+            assert error.code == 403
+        else:
+            raise AssertionError('Cross-site fetch/embed exposed')
     for account in ('personal', 'university'):
         request = Request(base + '/api/messages?account_id=' + account, headers={'Authorization': 'Basic ' + value})
         with urlopen(request, timeout=10) as response:
             assert any(row['id'] == 'demo-' + account for row in json.load(response))
-    print('PASS: health, UI/API/docs authentication, both synthetic mailboxes')
+    print('PASS: health, authentication, external navigation, cross-site protection, both synthetic mailboxes')
 
 
 if __name__ == '__main__':

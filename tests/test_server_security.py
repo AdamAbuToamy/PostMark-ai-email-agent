@@ -20,6 +20,8 @@ class ServerSecurityTests(unittest.TestCase):
         self.app = FastAPI()
         @self.app.get('/health')
         def health(): return {'status': 'ok'}
+        @self.app.api_route('/', methods=['GET', 'HEAD'])
+        def home(): return {'page': 'home'}
         @self.app.get('/api/messages')
         def read(): return ['synthetic']
         @self.app.post('/api/gmail/personal/actions/a/confirm')
@@ -52,6 +54,24 @@ class ServerSecurityTests(unittest.TestCase):
         with patch.dict(os.environ, {'EMAIL_AGENT_DEPLOYMENT':'server','EMAIL_AGENT_DRY_RUN':'false'}):
             self.assertTrue(self.client.post('/api/gmail/personal/actions/a/confirm',auth=self.auth).json()['approved_context'])
             with self.assertRaises(PermissionError): require_mail_write()
+        self.assertFalse(approved_request.get())
+
+    def test_external_link_can_open_authenticated_document(self):
+        headers={'Sec-Fetch-Site':'cross-site','Sec-Fetch-Mode':'navigate','Sec-Fetch-Dest':'document'}
+        self.assertEqual(self.client.get('/',headers=headers).status_code,401)
+        for method in ('GET','HEAD'):
+            with self.subTest(method=method):
+                self.assertEqual(self.client.request(method,'/',auth=self.auth,headers=headers).status_code,200)
+        self.assertFalse(approved_request.get())
+
+    def test_external_navigation_exception_never_allows_writes_or_embeds(self):
+        headers={'Sec-Fetch-Site':'cross-site','Sec-Fetch-Mode':'navigate','Sec-Fetch-Dest':'document'}
+        endpoint='/api/gmail/personal/actions/a/confirm'
+        self.assertEqual(self.client.post(endpoint,auth=self.auth,headers=headers).status_code,403)
+        for mode,destination in (('cors','empty'),('no-cors','image'),('navigate','iframe')):
+            with self.subTest(mode=mode,destination=destination):
+                self.assertEqual(self.client.get('/',auth=self.auth,headers={**headers,
+                    'Sec-Fetch-Mode':mode,'Sec-Fetch-Dest':destination}).status_code,403)
         self.assertFalse(approved_request.get())
 
     def test_gmail_egress_blocks_dry_run_and_unapproved_background(self):

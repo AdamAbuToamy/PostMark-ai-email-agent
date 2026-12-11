@@ -43,7 +43,14 @@ class ServerSecurity:
             response = JSONResponse({'detail': 'Owner authentication required'}, 401,
                 headers={'WWW-Authenticate': 'Basic realm="Postmark", charset="UTF-8"', 'Cache-Control': 'no-store'})
             return await response(scope, receive, send)
-        if headers.get(b'sec-fetch-site') == b'cross-site':
+        # A link from another site opens an authenticated document navigation.
+        # Keep blocking cross-site fetches, embeds and every unsafe method.
+        document_navigation = (
+            scope['method'] in ('GET', 'HEAD')
+            and headers.get(b'sec-fetch-mode') == b'navigate'
+            and headers.get(b'sec-fetch-dest') == b'document'
+        )
+        if headers.get(b'sec-fetch-site') == b'cross-site' and not document_navigation:
             return await JSONResponse({'detail': 'Cross-site request denied'}, 403)(scope, receive, send)
         if scope['method'] not in ('GET', 'HEAD', 'OPTIONS'):
             origin = headers.get(b'origin')
