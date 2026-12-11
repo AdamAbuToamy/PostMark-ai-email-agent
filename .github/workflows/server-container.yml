@@ -5,11 +5,53 @@ on:
 permissions:
   contents: read
 jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: browser/package-lock.json
+      - run: pip install -r requirements-runtime.txt -c requirements-server.lock
+      - run: npm ci --prefix browser --no-audit --no-fund
+      - run: npx playwright install --with-deps chromium
+        working-directory: browser
+      - name: Complete synthetic Python regression suite
+        env:
+          PYTHONPATH: src:tests
+          PYTHONUTF8: '1'
+          PYTHONWARNINGS: ignore::ResourceWarning
+        run: python -m unittest discover -s tests -q
   synthetic:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - name: Reject tracked secrets and mailbox storage
+        run: |
+          python3 - <<'PY'
+          from pathlib import PurePosixPath
+          import subprocess
+          files = subprocess.check_output(['git', 'ls-files', '-z']).decode().split('\0')
+          forbidden = []
+          for name in filter(None, files):
+              path = PurePosixPath(name)
+              private_dir = bool(set(path.parts) & {'tokens', 'storage', 'data', '.runtime', '.aws'})
+              private_name = path.name in {'credentials.json', 'token.json', '.env'}
+              private_env = path.name.startswith('.env.') and path.name != '.env.example'
+              database = path.suffix in {'.db', '.sqlite', '.sqlite3'} or name.endswith(('-wal', '-shm', '-journal'))
+              if private_dir or private_name or private_env or database:
+                  forbidden.append(name)
+          if forbidden:
+              raise SystemExit('Private files must not be tracked: ' + ', '.join(forbidden))
+          print('No tracked mailbox stores, OAuth tokens or private environment files')
+          PY
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
