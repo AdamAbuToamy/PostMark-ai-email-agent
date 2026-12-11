@@ -99,6 +99,7 @@ def main():
     # machine secret is never sent to browsers and keeps the app fail-closed.
     run(ec+['up','-d','--force-recreate','--wait','--wait-timeout','240','agent'],cwd=email,capture=False)
     run(pc+['up','-d','--force-recreate','--wait','--wait-timeout','180','portal'],cwd=portal,capture=False)
+    run(pc+['up','-d','--no-deps','--force-recreate','--wait','--wait-timeout','180','gateway'],cwd=portal,capture=False)
     after_id = run(ec+['ps','-q','agent'],cwd=email).strip()
     after = json.loads(run(['sudo','docker','inspect',after_id],cwd=email))[0]
     retained = {row['Destination']:row['Source'] for row in after['Mounts']}
