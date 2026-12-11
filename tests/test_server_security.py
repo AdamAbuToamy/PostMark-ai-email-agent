@@ -97,3 +97,36 @@ class ServerSecurityTests(unittest.TestCase):
         from email_agent.infrastructure.server_safety import dry_run
         with patch.dict(os.environ,{'EMAIL_AGENT_DEPLOYMENT':'server','EMAIL_AGENT_DRY_RUN':'typo'}):
             with self.assertRaises(ValueError):dry_run()
+
+    def test_configured_private_https_host_and_origin_reach_inner_loopback(self):
+        from starlette.middleware.trustedhost import TrustedHostMiddleware
+        from fastapi import Request
+        app=FastAPI()
+        @app.api_route('/',methods=['GET','PATCH'])
+        async def inner(request: Request):
+            return {'host':request.headers['host'],'origin':request.headers.get('origin')}
+        app.add_middleware(TrustedHostMiddleware,allowed_hosts=['127.0.0.1'])
+        app.add_middleware(ServerSecurity,username='adam',password_file=Path(self.tmp.name)/'password',
+            public_origin='https://postmark.synthetic.ts.net')
+        client=TestClient(app)
+        headers={'Host':'postmark.synthetic.ts.net','Origin':'https://postmark.synthetic.ts.net'}
+        self.assertEqual(client.get('/',headers=headers).status_code,401)
+        self.assertEqual(client.get('/',headers=headers,auth=self.auth).status_code,200)
+        response=client.patch('/',headers=headers,auth=self.auth)
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertEqual(response.json(),{'host':'127.0.0.1:8000','origin':'http://127.0.0.1:8000'})
+        for origin in ('https://attacker.invalid','http://postmark.synthetic.ts.net'):
+            self.assertEqual(client.patch('/',headers={**headers,'Origin':origin},auth=self.auth).status_code,403)
+        self.assertEqual(client.patch('/',auth=self.auth,headers={
+            'Host':'127.0.0.1:8000','Origin':'https://postmark.synthetic.ts.net',
+            'X-Forwarded-Host':'postmark.synthetic.ts.net','X-Forwarded-Proto':'https'}).status_code,403)
+        self.assertEqual(client.patch('/',auth=self.auth,headers={
+            'Host':'127.0.0.1:8000','Origin':'http://127.0.0.1:8000'}).status_code,200)
+
+    def test_public_origin_configuration_fails_closed(self):
+        secret=Path(self.tmp.name)/'password'
+        for origin in ('http://server.ts.net','https://owner:secret@server.ts.net',
+                       'https://server.ts.net/path','https://server.ts.net?x=y',
+                       'https://server.ts.net#fragment','https://*.ts.net','https://server.ts.net:99999'):
+            with self.subTest(origin=origin),self.assertRaises(ValueError):
+                ServerSecurity(self.app,'adam',secret,public_origin=origin)

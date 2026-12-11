@@ -86,6 +86,55 @@ There are no new firewall/router changes in this deployment. Rotate the owner
 password by replacing its private file and recreating the container; existing
 browser credentials then fail authentication.
 
+### Optional: a permanent private HTTPS URL through Tailscale
+
+For everyday phone/computer access, use Tailscale Serve instead of a persistent
+SSH window. Both the server and visiting device must be online in your permitted
+tailnet. This remains private; do not enable Funnel. First inspect existing
+configuration so another service is not overwritten:
+
+```bash
+tailscale status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"])'
+sudo tailscale serve status
+```
+
+If no Serve configuration exists, set `EMAIL_AGENT_PUBLIC_ORIGIN` in `.env` to
+the exact HTTPS name, without the trailing DNS dot, for example
+`https://SERVER.TAILNET.ts.net`. Then recreate the app and enable private HTTPS:
+
+```bash
+sudo docker compose up -d --force-recreate --wait --wait-timeout 240 agent
+sudo tailscale serve --bg --https=443 http://127.0.0.1:8000
+sudo tailscale serve status
+```
+
+Use the actual `EMAIL_AGENT_PORT` in the proxy target if changed. Follow the
+Tailscale authorization URL if it asks to enable HTTPS/MagicDNS. If another service
+already owns this Serve listener, preserve it and choose a separate HTTPS port;
+include that port in `EMAIL_AGENT_PUBLIC_ORIGIN`. Do not use `serve reset`.
+
+Open the printed HTTPS URL on your Tailscale-connected phone or computer from
+any network permitted by your tailnet policy. No SSH window is needed. `--bg`
+persists Serve across Tailscale/device restarts. Docker publishing remains on
+loopback. The application still requires the owner credential and validates the
+exact public Origin for writes; forwarded identity headers cannot log in.
+
+To choose a memorable password phrase, run on the host as `adam` (at least 24
+characters, such as several words; no special-symbol rule):
+
+```bash
+python3 scripts/server_password.py
+sudo docker compose up -d --force-recreate --wait --wait-timeout 240 agent
+```
+
+The script prompts privately, preserves the previous file on invalid input and
+never prints the password. Recreating the container activates the changed secret.
+The browser can save the credential for the HTTPS address. Keep the SSH tunnel
+only when running the one-time Google callback commands below.
+
+References: [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve),
+[Serve CLI and reboot behavior](https://tailscale.com/docs/reference/tailscale-cli/serve).
+
 ## 3. Connect Gmail (personal and university)
 
 Gmail is the supported provider. A university address must actually use Google

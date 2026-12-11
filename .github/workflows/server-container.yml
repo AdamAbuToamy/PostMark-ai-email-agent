@@ -102,7 +102,10 @@ jobs:
           test_server_security test_server_approval_flow test_server_backup test_server_oauth
           test_gmail_reconnect test_credential_persistence test_promotional_cleanup
           test_bulk_mail test_mail_recovery -q
-      - run: python3 scripts/server_init.py
+      - name: Prepare synthetic storage and explicit private HTTPS origin
+        run: |
+          python3 scripts/server_init.py
+          printf '\nEMAIL_AGENT_PUBLIC_ORIGIN=https://postmark.synthetic.ts.net\n' >> .env
       - run: docker compose config --quiet
       - run: docker compose build
       - run: docker compose run --rm agent python scripts/server_demo.py

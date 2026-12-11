@@ -3,6 +3,7 @@ import base64
 import json
 import os
 import time
+from urllib.parse import urlsplit
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -45,6 +46,13 @@ def main():
         request = Request(base + '/api/messages?account_id=' + account, headers={'Authorization': 'Basic ' + value})
         with urlopen(request, timeout=10) as response:
             assert any(row['id'] == 'demo-' + account for row in json.load(response))
+    public_origin = os.environ.get('EMAIL_AGENT_PUBLIC_ORIGIN')
+    if public_origin:
+        for path in ('/', '/api/accounts'):
+            request = Request(base + path, headers={'Authorization':'Basic ' + value,
+                'Host':urlsplit(public_origin).netloc})
+            with urlopen(request, timeout=10) as response:
+                assert response.status == 200
     print('PASS: health, authentication, external navigation, cross-site protection, both synthetic mailboxes')
 
 

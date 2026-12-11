@@ -6,6 +6,7 @@ import hmac
 import os
 from pathlib import Path
 import re
+from urllib.parse import urlsplit
 from starlette.responses import JSONResponse
 from email_agent.infrastructure.server_safety import approved_request
 
@@ -17,8 +18,21 @@ APPROVED_ROUTES = re.compile(
 
 
 class ServerSecurity:
-    def __init__(self, app, username, password_file):
+    def __init__(self, app, username, password_file, public_origin=None):
         self.app = app
+        self.public_origin = self.public_host = None
+        if public_origin:
+            origin = urlsplit(public_origin)
+            if (origin.scheme != 'https' or not origin.hostname or not origin.netloc.isascii()
+                    or origin.username is not None or origin.password is not None
+                    or origin.path not in ('', '/') or origin.query or origin.fragment
+                    or not re.fullmatch(r'[A-Za-z0-9.-]+', origin.hostname)):
+                raise ValueError('Public origin must be one exact HTTPS hostname, without credentials or a path')
+            port = origin.port  # Reject malformed ports before accepting configuration.
+            if port is not None and not 1 <= port <= 65535:
+                raise ValueError('Invalid public HTTPS port')
+            self.public_host = origin.hostname.lower() + (f':{port}' if port not in (None, 443) else '')
+            self.public_origin = 'https://' + self.public_host
         password = Path(password_file).read_text(encoding='utf-8').strip()
         if not username or len(password) < 24:
             raise ValueError('Server requires an owner username and a password of at least 24 characters')
@@ -52,9 +66,11 @@ class ServerSecurity:
         )
         if headers.get(b'sec-fetch-site') == b'cross-site' and not document_navigation:
             return await JSONResponse({'detail': 'Cross-site request denied'}, 403)(scope, receive, send)
+        host = headers.get(b'host', b'').decode('latin1')
+        public_request = self.public_host is not None and host.lower() == self.public_host
         if scope['method'] not in ('GET', 'HEAD', 'OPTIONS'):
             origin = headers.get(b'origin')
-            expected = (scope['scheme'] + '://' + headers.get(b'host', b'').decode('latin1')).encode()
+            expected = (self.public_origin if public_request else scope['scheme'] + '://' + host).encode()
             if origin is not None and origin != expected:
                 return await JSONResponse({'detail': 'Untrusted origin'}, 403)(scope, receive, send)
             if origin is not None:
@@ -62,6 +78,11 @@ class ServerSecurity:
                 # Normalize only AFTER authenticating and checking the real origin;
                 # this also permits SSH forwards using a different local port.
                 headers[b'origin'] = b'http://127.0.0.1:8000'
+        if public_request:
+            # TLS terminates at the operator's private proxy. Accept only the
+            # configured hostname after real owner authentication; never derive
+            # trust or the expected Origin from forwarding/identity headers.
+            headers[b'host'] = b'127.0.0.1:8000'
         # The inner API intentionally stays loopback-only. Only this authenticated
         # boundary supplies its trusted peer; forwarding headers are never trusted.
         scope = dict(scope, client=('127.0.0.1', 0), headers=list(headers.items()))
@@ -74,4 +95,5 @@ class ServerSecurity:
 
 def install_server_security(app):
     app.add_middleware(ServerSecurity, username=os.environ.get('EMAIL_AGENT_ADMIN_USER', 'adam'),
-        password_file=os.environ.get('EMAIL_AGENT_ADMIN_PASSWORD_FILE', '/run/secrets/admin_password'))
+        password_file=os.environ.get('EMAIL_AGENT_ADMIN_PASSWORD_FILE', '/run/secrets/admin_password'),
+        public_origin=os.environ.get('EMAIL_AGENT_PUBLIC_ORIGIN'))
