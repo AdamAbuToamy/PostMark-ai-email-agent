@@ -22,6 +22,19 @@ jobs:
       - run: npm ci --prefix browser --no-audit --no-fund
       - run: npx playwright install --with-deps chromium
         working-directory: browser
+      - name: Allow only the CI Chromium binaries to create their sandbox
+        # Ubuntu 24.04 AppArmor blocks downloaded Chromium user namespaces.
+        # Keep chromiumSandbox:true; do not change host-wide sysctl protections.
+        # https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md
+        run: |
+          sudo tee /etc/apparmor.d/postmark-ci-chromium > /dev/null <<EOF
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile postmark-ci-chromium ${HOME}/.cache/ms-playwright/**/chrome{,-headless-shell} flags=(unconfined) {
+            userns,
+          }
+          EOF
+          sudo apparmor_parser -r /etc/apparmor.d/postmark-ci-chromium
       - name: Verify sandboxed Chromium can launch on this runner
         working-directory: browser
         run: >-
