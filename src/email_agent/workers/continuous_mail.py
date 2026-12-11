@@ -75,7 +75,9 @@ def incremental(root,account,store,history,run):
 def inventory(root,account,store,messages,history,run,pages=3):
     with store.connect() as db:
         retry=db.execute('SELECT * FROM automation_inventory_retry WHERE account_id=?',(account,)).fetchone()
-    if retry and (retry['due']>time.time() or retry['attempts']>=5):return
+    # Retry a due inventory checkpoint even after a prolonged outage. Each cycle
+    # remains bounded; the attempt counter must not permanently disable sync.
+    if retry and retry['due']>time.time():return
     try:
         state=history.progress(account)
         with store.connect() as db:legacy=db.execute('SELECT legacy_pages FROM history_observation_runs WHERE account_id=?',(account,)).fetchone()
@@ -103,7 +105,7 @@ def inventory(root,account,store,messages,history,run,pages=3):
         with store.connect() as db:
             prior=db.execute('SELECT attempts FROM automation_inventory_retry WHERE account_id=?',(account,)).fetchone();attempt=(prior[0] if prior else 0)+1
             kind='expired_checkpoint' if code==400 else type(exc).__name__
-            db.execute('INSERT OR REPLACE INTO automation_inventory_retry VALUES(?,?,?,?)',(account,attempt,time.time()+min(3600,60*4**attempt),kind))
+            db.execute('INSERT OR REPLACE INTO automation_inventory_retry VALUES(?,?,?,?)',(account,attempt,time.time()+min(3600,60*4**min(attempt,3)),kind))
             db.execute('UPDATE automation_accounts SET last_error=? WHERE account_id=?',(kind,account))
 
 

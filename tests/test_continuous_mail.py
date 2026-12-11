@@ -9,6 +9,39 @@ import test_semantic_engine as engine
 
 
 class ContinuousTests(engine.SemanticEngineTests):
+    def test_inventory_resumes_due_checkpoint_after_many_network_failures(self):
+        from email_agent.workers.continuous_mail import inventory
+        self.prepare();history=SQLiteHistoryStore(self.work.path)
+        with self.work.connect() as db:
+            db.execute("INSERT INTO automation_inventory_retry VALUES('personal',500,0,'TimeoutError')")
+        reader=Mock();reader.list_message_page.return_value=([{'id':'new-reference'}],None)
+        with patch('email_agent.workers.continuous_mail.client',return_value=reader):
+            inventory(self.root,'personal',self.work,self.messages,history,self.work.begin_run(),1)
+        reader.list_message_page.assert_called_once_with(None,200,True)
+        self.assertTrue(history.progress('personal')['completed'])
+        with self.work.connect() as db:
+            self.assertIsNone(db.execute('SELECT * FROM automation_inventory_retry').fetchone())
+        # Replaying the completed cycle makes no additional remote request.
+        with patch('email_agent.workers.continuous_mail.client') as client:
+            inventory(self.root,'personal',self.work,self.messages,history,self.work.begin_run(),1)
+            client.assert_not_called()
+
+    def test_inventory_failure_retains_checkpoint_and_bounded_backoff(self):
+        from email_agent.workers.continuous_mail import inventory
+        self.prepare();history=SQLiteHistoryStore(self.work.path)
+        history.commit_observed_page('personal',None,[],'saved-page',[])
+        with self.work.connect() as db:
+            db.execute("INSERT INTO automation_inventory_retry VALUES('personal',500,0,'TimeoutError')")
+        reader=Mock();reader.list_message_page.side_effect=TimeoutError()
+        with patch('email_agent.workers.continuous_mail.client',return_value=reader),patch('email_agent.workers.continuous_mail.time.time',return_value=100):
+            inventory(self.root,'personal',self.work,self.messages,history,self.work.begin_run(),1)
+            inventory(self.root,'personal',self.work,self.messages,history,self.work.begin_run(),1)
+        reader.list_message_page.assert_called_once_with('saved-page',200,True)
+        self.assertEqual(history.progress('personal')['next_page_token'],'saved-page')
+        with self.work.connect() as db:
+            retry=db.execute('SELECT * FROM automation_inventory_retry').fetchone()
+        self.assertEqual(retry['attempts'],501);self.assertEqual(retry['due'],3700)
+
     def prepare(self):
         SQLiteHistoryStore(self.messages.database_path)
         self.work=ContinuousStore(self.messages.database_path,self.messages);self.work.initialize();self.work.configure('personal',True)

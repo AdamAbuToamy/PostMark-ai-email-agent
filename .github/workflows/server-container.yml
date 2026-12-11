@@ -6,6 +6,10 @@ permissions:
   contents: read
 jobs:
   regression:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -47,7 +51,23 @@ jobs:
           PYTHONPATH: src:tests
           PYTHONUTF8: '1'
           PYTHONWARNINGS: ignore::ResourceWarning
-        run: python -m unittest discover -s tests -q
+          TEST_SHARD: ${{ matrix.shard }}
+        run: |
+          python - <<'PY'
+          import hashlib, os, sys, unittest
+          def flatten(suite):
+              for test in suite:
+                  if isinstance(test, unittest.TestSuite):
+                      yield from flatten(test)
+                  else:
+                      yield test
+          tests = list(flatten(unittest.defaultTestLoader.discover('tests')))
+          shard = int(os.environ['TEST_SHARD'])
+          selected = [test for test in tests if int(hashlib.sha256(test.id().encode()).hexdigest(), 16) % 2 == shard]
+          print(f'Full suite: {len(tests)} tests; shard {shard}: {len(selected)}', flush=True)
+          result = unittest.TextTestRunner(verbosity=1).run(unittest.TestSuite(selected))
+          sys.exit(not result.wasSuccessful())
+          PY
   synthetic:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
