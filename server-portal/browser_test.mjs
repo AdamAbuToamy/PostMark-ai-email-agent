@@ -3,9 +3,9 @@ import assert from 'node:assert/strict'
 import {createRequire} from 'node:module'
 const require=createRequire(import.meta.url)
 const {chromium}=require('../browser/node_modules/playwright')
-const base=process.env.PORTAL_TEST_ORIGIN??'http://adamserver.portal-test:19090'
+const base=process.env.PORTAL_TEST_ORIGIN??'http://portaltest:19090'
 const browser=await chromium.launch({headless:true,chromiumSandbox:true,args:[
-  '--host-resolver-rules=MAP adamserver.portal-test 127.0.0.1','--no-proxy-server']})
+  '--host-resolver-rules=MAP portaltest 127.0.0.1,MAP adamserver.portal-test 127.0.0.1','--no-proxy-server']})
 try {
  const page=await browser.newPage({viewport:{width:390,height:844}})
  const errors=[],requests=[]

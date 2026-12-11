@@ -60,7 +60,7 @@ def main():
         (email/'compose.override.yaml').write_text((REPO/'compose.portal.yaml').read_text().replace('server-portal-backend','server-portal-test-backend'))
         spec=importlib.util.spec_from_file_location('portal_prepare',REPO/'server-portal/prepare.py')
         setup=importlib.util.module_from_spec(spec);spec.loader.exec_module(setup)
-        setup.prepare(portal,email,'http://adamserver.portal-test:19090')
+        setup.prepare(portal,email,'http://portaltest:19090')
         (portal/'compose.yaml').write_text((portal/'compose.yaml').read_text()
             .replace('server-portal:local','server-portal:portal-test').replace('server-portal-backend','server-portal-test-backend'))
         (portal/'.env').write_text((portal/'.env').read_text().replace('"9080"','"19090"'))
@@ -76,7 +76,7 @@ def main():
         def restart():
             run('email-agent-portal-test',['up','-d','--force-recreate','--wait','--wait-timeout','240'])
             run('server-portal-test',['up','-d','--force-recreate','--wait','--wait-timeout','180'])
-        print(check('http://adamserver.portal-test:19090','twelve-chars','http://127.0.0.1:19090',restart=restart))
+        print(check('http://portaltest:19090','twelve-chars','http://127.0.0.1:19090',restart=restart))
         identity=run('email-agent-portal-test',['ps','-q','agent'],capture=True).strip()
         inspected=json.loads(subprocess.check_output([docker,'inspect',identity]))[0]
         if any(inspected['NetworkSettings'].get('Ports',{}).values()):
