@@ -50,6 +50,13 @@ class CentralAuthenticationTests(TestCase):
         self.login()
         self.assertEqual(self.client.get('/auth/verify',HTTP_HOST='attacker.invalid').status_code,400)
 
+    def test_wrong_password_never_creates_an_authenticated_session(self):
+        token = self.token('/login/')
+        response = self.client.post('/login/', {'username':'adam','password':'wrong password',
+            'csrfmiddlewaretoken':token}, HTTP_ORIGIN='http://testserver')
+        self.assertEqual(response.status_code,200)
+        self.assertEqual(self.client.get('/auth/verify').status_code,401)
+
     def test_csrf_blocks_login_logout_and_app_mutations_from_other_origins(self):
         self.assertEqual(self.client.post('/login/',{'username':'adam','password':self.password}).status_code,403)
         self.login()
