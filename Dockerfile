@@ -1,4 +1,6 @@
 FROM node:24-bookworm-slim AS frontend
+ARG EMAIL_AGENT_WEB_BASE=/
+ENV EMAIL_AGENT_WEB_BASE=${EMAIL_AGENT_WEB_BASE}
 WORKDIR /build
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci --no-audit --no-fund

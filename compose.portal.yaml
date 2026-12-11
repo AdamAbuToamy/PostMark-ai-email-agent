@@ -1,0 +1,15 @@
+# Apply explicitly only after the portal has passed its preflight checks.
+services:
+  agent:
+    build:
+      args:
+        EMAIL_AGENT_WEB_BASE: /apps/email-agent/
+    ports: !reset []
+    networks:
+      default: {}
+      server-portal-backend:
+        aliases: [email-agent]
+networks:
+  server-portal-backend:
+    external: true
+    name: server-portal-backend

@@ -1,3 +1,4 @@
+import { appFetch as fetch } from '../deployment.ts'
 interface ReadOptions {
   signal?: AbortSignal
   headers?: HeadersInit

@@ -1,3 +1,4 @@
+import { appURL } from '../deployment.ts'
 import {useEffect,useState} from 'react'
 import type {AccountId} from '../api/emails'
 import {readLocal} from '../api/mailboxes'
@@ -24,7 +25,7 @@ export function ProposalEvidence({account,id,fingerprint,reasonLabel='Why this c
    {message.sender&&<p className="pm-evidence-sender" dir="auto">{message.sender}</p>}
    {message.purpose&&<p dir="auto">{message.purpose.replaceAll('_',' ')}</p>}
    {message.changed?<p role="status">Message changed since this proposal. Refresh before approval.</p>:message.evidence.length?message.evidence.map((e,i)=><blockquote key={i} dir="auto"><small>{e.field==='history_context'?'Earlier thread':e.field==='subject'?'Subject':'Message excerpt'}</small><p>{e.quote}</p></blockquote>):<p className="v5-actions-note">No saved quotation available. Open the message to review it.</p>}
-   <a className="v5-small-button" href={`/inbox?account=${account}&message=${encodeURIComponent(message.id)}`}>Open message</a>
+   <a className="v5-small-button" href={appURL(`/inbox?account=${account}&message=${encodeURIComponent(message.id)}`)}>Open message</a>
   </article>)}</div>
   {error&&<p role="alert">{error}</p>}
   {data.next_offset!=null&&<button className="v5-small-button" disabled={more} onClick={()=>void loadMore()}>{more?'Loading…':'Show more messages'}</button>}

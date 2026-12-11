@@ -1,5 +1,6 @@
 import { lastMailboxSnapshot, invalidateMailboxSnapshots } from './api/mailboxCache'
 import {ProposalNotifications} from './components/ProposalNotifications'
+import { appBase } from './deployment.ts'
 import { useCallback, useEffect, useMemo, useState, useRef, lazy, Suspense, type ComponentProps } from 'react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import {
@@ -301,6 +302,7 @@ export default function App() {
 
       <main className="v5-main">
         <header className="v5-topbar">
+          {appBase && <a href="/" aria-label="Server portal">بوابة السيرفر</a>}
           <div className="v5-location">
             Workspace <ChevronRight size={14} /> <strong>{pageTitle}</strong>
           </div>

@@ -1,3 +1,4 @@
+import { appFetch as fetch } from '../deployment.ts'
 import { useEffect, useState } from 'react'
 import { Download, Image as ImageIcon, Paperclip } from 'lucide-react'
 import { attachmentURL, type AccountId, type EmailAttachment } from '../api/emails'

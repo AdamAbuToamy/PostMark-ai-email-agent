@@ -1,3 +1,4 @@
+import { appFetch as fetch } from '../deployment.ts'
 import {Inspector} from './Inspector'
 import {useEffect,useRef,useState} from 'react'
 import type {AccountId} from '../api/emails'

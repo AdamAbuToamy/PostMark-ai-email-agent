@@ -1,5 +1,10 @@
 # Email Agent on Ubuntu Server 24.04 (amd64)
 
+> For the central daily-use server portal requested later, follow
+> [server-portal/README.md](server-portal/README.md) on `codex/server-portal` instead.
+> Its root is the portal and Email Agent lives at `/apps/email-agent/`. Do not
+> apply this standalone/root Serve rollout on top of a portal deployment.
+
 Target: `adam`, `/srv/apps/email-agent`, Docker Engine + Compose v2. The image
 builds the React/TypeScript UI with Node 24 and runs Python 3.12/FastAPI. No GPU,
 Ollama, SMTP server, public port, reverse proxy or Tailscale configuration is

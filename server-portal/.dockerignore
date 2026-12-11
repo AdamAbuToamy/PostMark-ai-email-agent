@@ -1,0 +1,7 @@
+**
+!requirements.txt
+!manage.py
+!portal/
+!portal/**
+**/__pycache__/
+**/*.pyc

@@ -1,3 +1,4 @@
+import { appURL } from '../deployment.ts'
 import {MailActionQueue} from './MailActionQueue'
 import {Inspector} from './Inspector'
 import {LiveModels} from './LiveModels'
@@ -35,7 +36,7 @@ function AccountHybridStatus({account,compact}:{account:AccountId;compact:boolea
     <div><dt>Classified</dt><dd>{review.assigned.toLocaleString()}</dd></div>
     <div><dt>Awaiting approval</dt><dd>{(review.awaiting_approval??0).toLocaleString()}</dd></div>
     <div><dt>Awaiting a category</dt><dd>{(review.awaiting_category??0).toLocaleString()}</dd></div>
-    <div className={(review.needs_review??0)>0?'needs-attention':''}><dt>Needs your review</dt><dd>{(review.needs_review??0)>0?<a href={'/review?account='+account}>{(review.needs_review??0).toLocaleString()}<span>Review messages →</span></a>:'0'}</dd></div>
+    <div className={(review.needs_review??0)>0?'needs-attention':''}><dt>Needs your review</dt><dd>{(review.needs_review??0)>0?<a href={appURL('/review?account='+account)}>{(review.needs_review??0).toLocaleString()}<span>Review messages →</span></a>:'0'}</dd></div>
    </dl>}
    <div className="pm-review-coverage"><div><strong>{review.total.toLocaleString()}</strong><span>Messages in this review</span></div><p>Excludes {review.excluded_trash.toLocaleString()} in Trash and {review.excluded_manual.toLocaleString()} manual decisions.</p>{review.needs_body>0&&<div className="pm-review-content-note"><strong>{review.needs_body.toLocaleString()}</strong><span>need readable content before analysis</span></div>}</div></>:<p role="status">Loading full review progress…</p>}
    <dl className="pm-engine-summary" aria-label="AI availability"><div><dt>Usage policy</dt><dd>{state.engine.free_only?'Free only':'Account policy'}</dd></div><div><dt>Local AI</dt><dd>{state.engine.local_enabled===false?'Disabled':state.engine.local}</dd></div><div><dt>{review?.policy?'Model availability':'Cloud availability'}</dt><dd>{a.model_availability?{ready:'Available',busy:'In use',cooldown:'Cooling down',unavailable:'Unavailable'}[a.model_availability]:state.engine.cloud_state}</dd></div></dl>

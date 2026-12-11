@@ -1,0 +1,54 @@
+name: Central server portal
+on:
+  pull_request:
+  workflow_dispatch:
+permissions: {contents: read}
+jobs:
+  portal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - uses: actions/setup-node@v4
+        with: {node-version: '24'}
+      - run: pip install -r server-portal/requirements.txt
+      - name: Central authentication and session revocation
+        run: |
+          mkdir -p .runtime/maintenance/portal-unit-state
+          printf synthetic-only-ci-secret > .runtime/maintenance/portal-unit-state/secret-key
+          PORTAL_STATE="$PWD/.runtime/maintenance/portal-unit-state" python server-portal/manage.py test portal -v 1
+      - run: node --test frontend/tests/*.test.mjs
+      - run: docker build --build-arg EMAIL_AGENT_WEB_BASE=/apps/email-agent/ -t email-agent:portal-test .
+      - run: docker build -t server-portal:portal-test server-portal
+      - name: Compose login, private backend, logout replay and data/session persistence
+        run: python server-portal/compose_smoke.py --root "$PWD/.runtime/maintenance/portal-compose-test-ci" --keep
+      - run: npm ci --prefix browser --no-audit --no-fund
+      - run: npx playwright install --with-deps chromium
+        working-directory: browser
+      - name: Permit sandboxed Chromium on the disposable Ubuntu runner
+        run: |
+          sudo tee /etc/apparmor.d/postmark-ci-chromium > /dev/null <<EOF
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile postmark-ci-chromium ${HOME}/.cache/ms-playwright/**/chrome{,-headless-shell} flags=(unconfined) {
+            userns,
+          }
+          EOF
+          sudo apparmor_parser -r /etc/apparmor.d/postmark-ci-chromium
+      - name: Mobile browser on HTTP, path-prefixed app and logout
+        env:
+          PORTAL_SCREENSHOT: .runtime/maintenance/portal-compose-test-ci/portal-mobile.png
+        run: node server-portal/browser_test.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: portal-verification
+          path: |
+            .runtime/maintenance/portal-compose-test-ci/receipt.json
+            .runtime/maintenance/portal-compose-test-ci/portal-mobile.png
+          if-no-files-found: ignore
+      - name: Remove owned synthetic containers
+        if: always()
+        run: python server-portal/compose_smoke.py --root "$PWD/.runtime/maintenance/portal-compose-test-ci" --cleanup

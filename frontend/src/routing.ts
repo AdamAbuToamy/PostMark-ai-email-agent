@@ -1,13 +1,15 @@
+import { appFetch as fetch, randomID, appBase, appURL } from './deployment.ts'
 import { useEffect, useState, useSyncExternalStore } from 'react'
 import type { AccountId, EmailMessage } from './api/emails'
 export type Page = 'organization' | 'groups' | 'ai-activity' | 'sync-history' | 'spam' | 'categories' | 'overview' | 'inbox' | 'bills' | 'jobs' | 'courses' | 'promotions' | 'settings' | 'review' | 'subscriptions' | 'not-found' | 'cleanup-review' | 'trash' | 'automatic-cleanup' | `category:${string}`
 export interface Route { page: Page; account: AccountId; messageId?: string; filter?:'eligible'|'protected'|'needs_review'|'history' }
-const documentId=crypto.randomUUID()
+const documentId=randomID()
 const paths: Record<string, Page> = {organization:'organization',groups:'organization','ai-activity':'ai-activity', 'sync-history':'ai-activity',spam:'spam', categories:'categories', 'cleanup-review':'cleanup-review',trash:'trash','automatic-cleanup':'automatic-cleanup', '': 'inbox', overview: 'inbox', inbox: 'inbox', bills: 'bills', jobs: 'jobs', courses: 'courses', promotions: 'promotions', settings: 'settings', review: 'review', subscriptions: 'subscriptions', orders: 'category:orders', security: 'category:security' }
 export function parseRoute(url: URL): Route {
+  if (appBase && url.pathname !== appBase && !url.pathname.startsWith(appBase + '/')) return {page:'not-found',account:'personal'}
   const account = url.searchParams.get('account') ?? 'personal'
   let path: string
-  try { path = decodeURIComponent(url.pathname.replace(/^\/|\/$/g, '')) } catch { return { page: 'not-found', account: 'personal' } }
+  try { path = decodeURIComponent((appBase ? url.pathname.slice(appBase.length) : url.pathname).replace(/^\/|\/$/g, '')) } catch { return { page: 'not-found', account: 'personal' } }
   const page = paths[path] ?? (path.startsWith('categories/') && /^[a-z][a-z0-9_]{1,49}$/.test(path.slice(11)) ? `category:${path.slice(11)}` as Page : 'not-found')
   const messageId = url.searchParams.get('message') ?? undefined
   if (!['personal', 'university'].includes(account) || (messageId && !/^[a-zA-Z0-9_-]{1,256}$/.test(messageId))) return { page: 'not-found', account: 'personal' }
@@ -18,7 +20,7 @@ export function routeURL(route: Route) {
   const query = new URLSearchParams({ account: route.account })
   if(route.filter)query.set('view',route.filter)
   if (route.messageId) query.set('message', route.messageId)
-  return `/${path}?${query}`
+  return appURL(`/${path}?${query}`)
 }
 function subscribe(callback: () => void) {
   window.addEventListener('popstate', callback); window.addEventListener('postmark:navigate', callback)
