@@ -1,48 +1,96 @@
-# Credentials and private configuration
-.env
-.env.*
-!.env.example
-credentials*.json
-client_secret*.json
-token*.json
-tokens/
-*secrets*/
-*.pem
-*.key
+.venv/
+storage/
+secrets/
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
 .aws/
 .codex/
 .agents/
-# Private mail, runtime state, exports and recovery files
-data/
-.runtime/
 backups/
-*.db
-*.db-*
-*.sqlite
-*.sqlite-*
-*.sqlite3
-*.sqlite3-*
-*.log
-*.trace
-*.har
-*.eml
-*.mbox
-*.zip
-*.tar.gz
-attachments/
-exports/
-# Build/development state
-.venv/
+*.backup
+*.before-*
+*.before.*
+.env
+.env.*
+!.env.example
 __pycache__/
-*.py[cod]
-node_modules/
-dist/
-coverage/
-.pytest_cache/
-*.tsbuildinfo
-*.before*
-**/.ui-backup*/
-**/.design-backup*/
+*.pyc
+credentials.json
+token.json
+tokens/
+data/
+*.db
+*.sqlite3
+
+# Windows metadata
 *:Zone.Identifier
-# Locally captured screenshots need a separate privacy review
-desktop/windows/mini-preview.png
+
+# Frontend output
+frontend/node_modules/
+frontend/dist/
+
+# Local backups
+frontend/backup_ui_v5/
+frontend/src/*.before-search
+
+# Private, operator-created Batch 3 SQLite backups
+backups/batch3-*/
+
+# Dedicated isolated-browser runtime dependencies
+browser/node_modules/
+
+# Private source checkpoints and integrity manifests
+backups/core-release-*/
+
+# Private cancellation/model release checkpoint
+backups/completion-release-*/
+
+# Private final unsubscribe release checkpoints
+backups/final-unsubscribe-release-*/
+
+# Private automatic-cleanup release checkpoints
+backups/cleanup-release-*/
+
+# Private mail-management release checkpoints
+backups/mail-management-release-*/
+
+# Private intelligent-organization backups, source checkpoints and verification
+backups/intelligent-organization-*/
+
+# Private UX/product checkpoints and SQLite snapshots
+backups/ux-product-*/
+
+# Private focused layout/employment release checkpoints
+backups/focused-*/
+
+backups/semantic-engine-*/
+
+backups/semantic-review-*/
+
+backups/content-fill-*/
+backups/autonomous-*/
+
+backups/local-agent-*/
+
+backups/full-mailbox-*/
+backups/hybrid-*/
+.runtime/
+
+/desktop/windows/mini-preview.png
+
+backups/ux-control-*/
+
+backups/providers-*/
+
+backups/routing-*/
+
+backups/provider-probes-*/
+
+backups/qualification-*/
+
+# Local static-analysis state
+.desloppify/

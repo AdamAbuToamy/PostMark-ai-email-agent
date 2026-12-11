@@ -52,6 +52,9 @@ class SQLiteMessageRepository:
             connection.execute("INSERT OR IGNORE INTO message_schema_versions VALUES (4)")
             connection.execute("CREATE TABLE IF NOT EXISTS message_content_state(account_id TEXT,message_id TEXT,status TEXT NOT NULL,characters INTEGER NOT NULL,digest TEXT NOT NULL,source TEXT NOT NULL,PRIMARY KEY(account_id,message_id))")
             connection.execute("INSERT OR IGNORE INTO message_schema_versions VALUES (5)")
+            from email_agent.infrastructure.database.retention_store import initialize as initialize_retention
+            initialize_retention(connection)
+            connection.execute("INSERT OR IGNORE INTO message_schema_versions VALUES (6)")
             if "label_ids" not in columns:
                 connection.execute(
                     "ALTER TABLE messages "
@@ -74,6 +77,7 @@ class SQLiteMessageRepository:
 
     @staticmethod
     def save_in_transaction(connection, message: EmailMessage) -> None:
+        old=connection.execute("SELECT label_ids,labels_known FROM messages WHERE account_id=? AND message_id=?",(message.account_id,message.id)).fetchone()
         connection.execute("""
             INSERT INTO messages
                 (account_id, message_id, sender, subject, internal_date_ms, label_ids, labels_known)
@@ -102,6 +106,9 @@ class SQLiteMessageRepository:
             json.dumps(message.label_ids or ()),
             int(message.label_ids is not None),
         ))
+        if old and old[1] and connection.execute("SELECT 1 FROM sqlite_master WHERE name='retention_feedback'").fetchone():
+            from email_agent.infrastructure.database.retention_store import observe_labels
+            observe_labels(connection,message.account_id,message.id,json.loads(old[0]),message.label_ids)
         if message.list_headers is not None:
             connection.execute("INSERT INTO message_list_headers VALUES (?,?,?) ON CONFLICT(account_id,message_id) DO UPDATE SET headers=excluded.headers", (message.account_id, message.id, json.dumps(dict(message.list_headers))))
 
@@ -109,6 +116,7 @@ class SQLiteMessageRepository:
         self,
         account_id: str,
         limit: int = 50,
+        *, include_trash: bool = True,
     ) -> list[EmailMessage]:
         if not 1 <= limit <= 1000:
             raise ValueError("Limit must be between 1 and 1000")
@@ -118,10 +126,10 @@ class SQLiteMessageRepository:
                 SELECT message_id, account_id, sender, subject,
                        internal_date_ms, label_ids, labels_known
                 FROM messages
-                WHERE account_id = ?
+                WHERE account_id = ? AND (? OR NOT EXISTS(SELECT 1 FROM json_each(messages.label_ids) WHERE value='TRASH'))
                 ORDER BY internal_date_ms DESC, rowid DESC
                 LIMIT ?
-            """, (account_id, limit)).fetchall()
+            """, (account_id, include_trash, limit)).fetchall()
 
         return [
             EmailMessage(
@@ -159,8 +167,13 @@ class SQLiteMessageRepository:
             rows = db.execute("SELECT message_id, account_id, sender, subject, internal_date_ms, label_ids, labels_known FROM messages WHERE account_id=? AND message_id>? ORDER BY message_id LIMIT ?", (account_id, after, limit)).fetchall()
         return [EmailMessage(*r[:5], tuple(json.loads(r[5])) if r[6] else None) for r in rows]
 
-    def update_labels(self, account_id, message_id, labels):
+    def update_labels(self, account_id, message_id, labels, *, external=False):
         with closing(sqlite3.connect(self._database_path)) as db, db:
+            if external:
+                old=db.execute("SELECT label_ids,labels_known FROM messages WHERE account_id=? AND message_id=?",(account_id,message_id)).fetchone()
+                if old and old[1]:
+                    from email_agent.infrastructure.database.retention_store import observe_labels
+                    observe_labels(db,account_id,message_id,json.loads(old[0]),labels)
             db.execute("UPDATE messages SET label_ids=?,labels_known=1 WHERE account_id=? AND message_id=?", (json.dumps(list(labels)), account_id, message_id))
 
     def record_list_headers(self, account_id, message_id, headers):
@@ -168,6 +181,19 @@ class SQLiteMessageRepository:
             db.execute("CREATE TABLE IF NOT EXISTS message_list_headers(account_id TEXT,message_id TEXT,headers TEXT NOT NULL,PRIMARY KEY(account_id,message_id))")
             if db.execute("SELECT 1 FROM messages WHERE account_id=? AND message_id=?", (account_id, message_id)).fetchone():
                 db.execute("INSERT INTO message_list_headers VALUES (?,?,?) ON CONFLICT(account_id,message_id) DO UPDATE SET headers=excluded.headers", (account_id, message_id, json.dumps(headers)))
+
+    def complete_local_body(self, account: str, message_id: str) -> str | None:
+        """Return only an owned, complete and digest-verified saved text."""
+        import hashlib
+        with closing(sqlite3.connect(self._database_path)) as db:
+            row = db.execute("""SELECT b.body_text,c.digest FROM messages m
+                JOIN message_search_content b USING(account_id,message_id)
+                JOIN message_content_state c USING(account_id,message_id)
+                WHERE m.account_id=? AND m.message_id=? AND c.status='complete'""",
+                (account,message_id)).fetchone()
+        if not row or hashlib.sha256(row[0].encode()).hexdigest() != row[1]:
+            return None
+        return row[0]
 
     def record_search_content(self, account, message_id, body_text, *, complete=False):
         if not isinstance(body_text,str):
@@ -181,6 +207,12 @@ class SQLiteMessageRepository:
             before=db.execute('SELECT body_text FROM message_search_content WHERE account_id=? AND message_id=?',(account,message_id)).fetchone()
             previous_state=db.execute('SELECT status FROM message_content_state WHERE account_id=? AND message_id=?',(account,message_id)).fetchone() if has_state else None
             db.execute("INSERT INTO message_search_content VALUES (?,?,?) ON CONFLICT(account_id,message_id) DO UPDATE SET body_text=excluded.body_text",(account,message_id,body_text))
+            if before and before[0]!=body_text and db.execute("SELECT 1 FROM sqlite_master WHERE name='semantic_frames'").fetchone():
+                frame=db.execute('SELECT payload FROM semantic_frames WHERE account_id=? AND message_id=?',(account,message_id)).fetchone()
+                if frame:
+                    old=json.loads(frame[0]);new={**old,'analysis_reason':'content_changed','understood':False}
+                    db.execute('INSERT INTO semantic_frame_history(account_id,message_id,before_json,after_json) VALUES(?,?,?,?)',(account,message_id,frame[0],json.dumps(new)))
+                    db.execute('UPDATE semantic_frames SET payload=?,updated_at=CURRENT_TIMESTAMP WHERE account_id=? AND message_id=?',(json.dumps(new),account,message_id))
             if has_state:
                 import hashlib
                 db.execute("INSERT INTO message_content_state VALUES(?,?,?,?,?,?) ON CONFLICT(account_id,message_id) DO UPDATE SET status=excluded.status,characters=excluded.characters,digest=excluded.digest,source=excluded.source",(account,message_id,'complete' if complete else 'unverified',len(body_text),hashlib.sha256(body_text.encode()).hexdigest(),'gmail_raw' if complete else 'legacy_or_preview'))
@@ -210,8 +242,9 @@ class SQLiteMessageRepository:
             WHERE m.account_id=? AND (?='' OR instr(fold(m.sender),fold(?)) OR instr(fold(m.subject),fold(?)) OR instr(fold(COALESCE(c.body_text,'')),fold(?)))
             AND (? IS NULL OR a.message_id IS NULL) AND (? IS NULL OR a.category_id=?)
             AND (?='all' OR COALESCE(s.state,'new')=?)
-            AND (? IS NULL OR (m.labels_known=1 AND EXISTS(SELECT 1 FROM json_each(m.label_ids) WHERE value=?)))"""
-        parameters=(account_id,search,search,search,search,classification,category,category,state,state,label,label)
+            AND (? IS NULL OR (m.labels_known=1 AND EXISTS(SELECT 1 FROM json_each(m.label_ids) WHERE value=?)))
+            AND (? IS 'TRASH' OR NOT EXISTS(SELECT 1 FROM json_each(m.label_ids) WHERE value='TRASH'))"""
+        parameters=(account_id,search,search,search,search,classification,category,category,state,state,label,label,label)
         with closing(sqlite3.connect(self._database_path)) as db:
             db.row_factory=sqlite3.Row
             db.create_function("fold",1,normalize_search_text,deterministic=True)

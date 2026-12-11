@@ -174,11 +174,8 @@ class ConversationTests(Base):
         self.assertEqual(self.store.get('personal',preview['id'])['status'],'succeeded')
         self.assertTrue(self.store.audit('personal',preview['id']))
 
-    def test_running_actions_and_requests_protect_clear_and_expired_request_can_be_cleared(self):
+    def test_clear_cancels_read_request_but_running_approved_actions_are_protected(self):
         self.store.begin_request('personal','running','fp')
-        with self.assertRaises(ValueError):self.store.change_conversation('personal','clear_all')
-        with closing(sqlite3.connect(self.messages.database_path)) as db,db:
-            db.execute("UPDATE chat_requests SET expires=0 WHERE account_id='personal'")
         self.store.change_conversation('personal','clear_all')
         self.assertFalse(self.store.request_active('personal','running'))
         preview=self.chat.run('personal','Move this message to Orders',['sale1'])['results'][0]['preview']

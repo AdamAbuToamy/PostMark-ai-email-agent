@@ -9,6 +9,7 @@ from email_agent.application.promotional_cleanup import eligible_ad,advertising_
 from email_agent.application.local_understanding import understand
 from email_agent.application.smart_sections import attention_state
 from email_agent.application.subscriptions import subscription_identity
+from email_agent.application.cleanup_protection import SEMANTIC_REVIEW_HOLDS
 
 
 class MailStore(Protocol):
@@ -20,7 +21,7 @@ class MailStore(Protocol):
     def summary(self,account): ...
     def assessments(self,account,verdict,search,offset,limit): ...
     def trash(self,account,search,offset,limit): ...
-    def history(self,account,search,offset,limit): ...
+    def history(self,account,search,offset,limit,message_id=None,direction=None): ...
     def protect(self,account,scope,identity,reason): ...
     def changed_page(self,account,limit=50): ...
     def commit_changed(self,account,before,after,rows): ...
@@ -42,9 +43,12 @@ def assess(message,decision,exclusions,protection=None,body=None):
     def result(verdict,reason,confidence='Protected'):
         kind=retention_reason_kind(verdict,reason)
         return {**row,'verdict':verdict,'reason':reason,'confidence':confidence,'protection_kind':kind}
-    legacy_semantic_hold=protection in {'Semantic sensitivity or unresolved meaning; retain for organization','Content purpose not verified; retained during content review'}
+    legacy_semantic_hold=protection in SEMANTIC_REVIEW_HOLDS
     historical_hold=protection=='Historical discovery; no historical cleanup approval'
     if protection and not (legacy_semantic_hold or historical_hold):return result('protected',protection)
+    if (decision.get('retention') or {}).get('contract')=='inbox-retention-1':
+        eligible,reason=eligible_ad(message,decision,exclusions,-1,body,True)
+        return result('eligible',reason,'High') if eligible else result('protected',reason)
     evidence=understand(message,body or '')
     if evidence and evidence.protected:return result('protected',evidence.name)
     if evidence and evidence.kind.startswith('github_'):return result('protected','Development notification; keep by default')
@@ -64,11 +68,12 @@ def assess(message,decision,exclusions,protection=None,body=None):
     if attention_state(message,decision)=='untouched':return result('needs_review','Awaiting content' if not body else 'Purpose uncertain','Needs review')
     if message.label_ids is None:return result('needs_review','Gmail labels unknown; verify before cleanup','Needs review')
     if decision.get('status')!='classified':return result('needs_review','Uncertain classification; manual review required','Needs review')
-    eligible,reason=eligible_ad(message,decision,exclusions,-1,body)
+    if legacy_semantic_hold and not decision.get('retention'):return result('needs_review','Semantic evidence needs review','Needs review')
+    eligible,reason=eligible_ad(message,decision,exclusions,-1,body,bool(decision.get('retention')))
     if eligible:return result('eligible','Historical advertisement · exact review approval required' if historical_hold else 'Verified advertising signals','High · local signals')
     if legacy_semantic_hold:return result('needs_review','Awaiting content' if not body else 'Semantic evidence needs review','Needs review')
     if reason=='Sensitive content evidence; retained until its purpose is verified' and evidence and evidence.category=='promotions':return result('needs_review','Mixed advertising content; evidence review pending','Needs review')
-    if reason in ('Message content not inspected; retained for content review','Classification needs review','Not confidently classified advertising','Insufficient independent advertising signals'):return result('needs_review','Awaiting content' if not body else 'Insufficient advertising evidence','Needs review')
+    if reason in ('Message content not inspected; retained for content review','Classification needs review','Not confidently classified advertising','Insufficient independent advertising signals','Fresh high-confidence AI Trash evidence required','Complete current-body evidence required','Inbox classification still requires review'):return result('needs_review','Awaiting content' if not body else 'Insufficient advertising evidence','Needs review')
     if historical_hold:return result('protected',protection)
     return result('protected',reason)
 
@@ -143,7 +148,7 @@ class MailManagement:
 
     def listing(self,account,view='eligible',search='',offset=0,limit=50):
         self.cleanup.validate(account)
-        if view not in ('eligible','protected','history','trash','spam') or len(search)>200 or offset<0 or not 1<=limit<=100:raise ValueError('Invalid mailbox page')
+        if view not in ('eligible','protected','needs_review','history','trash','spam') or len(search)>200 or offset<0 or not 1<=limit<=100:raise ValueError('Invalid mailbox page')
         if view=='history':result=self.store.history(account,search,offset,limit)
         elif view=='spam':result=self.store.trash(account,search,offset,limit,'SPAM')
         elif view=='trash':
@@ -166,6 +171,11 @@ class MailManagement:
             item['category_name']=names.get(item.get('current_category') or item.get('category_id'),'Unclassified')
             if isinstance(item.get('label_ids'),str):item['label_ids']=json.loads(item['label_ids'])
         return {**result,**self.progress(account)}
+
+    def movements(self,account,direction='all',search='',offset=0,limit=25):
+        self.cleanup.validate(account)
+        if len(search)>200 or offset<0 or not 1<=limit<=100:raise ValueError('Invalid movement page')
+        return self.store.history(account,search,offset,limit,direction=direction)
 
     def keep(self,account,id):
         self.evaluate(account,id)

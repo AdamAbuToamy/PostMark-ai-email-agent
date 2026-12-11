@@ -13,10 +13,10 @@ class FinalFreeAITests(unittest.TestCase):
   self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup);self.root=Path(self.tmp.name)
   self.store=SQLiteHybridStore(self.root/'mail.db');self.store.initialize()
   self.cap=ModelCapability('mistral','proven',32000,free=True,structured=True,validated=True,quality={'en':.95})
- def test_only_five_providers_are_active_and_archived_rows_secrets_remain(self):
-  self.assertEqual(set(ACTIVE_PROVIDERS),{'ollama','gemini','groq','mistral','zai'});self.assertEqual(SETUP_PROVIDERS,ACTIVE_PROVIDERS)
+ def test_supported_providers_are_active_and_archived_rows_secrets_remain(self):
+  self.assertEqual(set(ACTIVE_PROVIDERS),{'ollama','gemini','groq','mistral','zai','cloudflare'});self.assertEqual(set(SETUP_PROVIDERS),set(ACTIVE_PROVIDERS))
   secrets=LocalSecretStore(self.root/'secrets')
-  for provider in ('siliconflow','nvidia','openrouter','cloudflare','openai','cerebras','sambanova'):
+  for provider in ('siliconflow','nvidia','openai','cerebras','sambanova','openrouter','bytez'):
    secrets.put(provider,'saved-private-key');cap=replace(self.cap,provider=provider)
    self.store.register(cap,time.time()+86400)
    with self.store.connect() as db:db.execute('update hybrid_providers set enabled=1 where provider=?',(provider,))

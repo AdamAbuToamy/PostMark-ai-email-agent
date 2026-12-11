@@ -16,7 +16,7 @@ class HybridAPITests(Base):
         admission.start();self.addCleanup(admission.stop)
         app=FastAPI()
         register_message_management_routes(app,self.messages,self.root/'data/categories.db')
-        with patch.dict(os.environ,{},clear=True):register_batch3_routes(app,self.messages,self.root,Mock(),lambda:Mock())
+        with patch.dict(os.environ,{},clear=True):register_batch3_routes(app,self.messages,self.root,Mock(),lambda:Mock(),unsubscribe_browser=Mock())
         api=TestClient(app,client=('127.0.0.1',1234));self.addCleanup(api.close);self.app=app
         return api
     def test_secret_config_is_private_and_account_consent_is_not_inferred(self):
@@ -71,6 +71,19 @@ class HybridAPITests(Base):
         self.assertEqual(response.status_code,200,response.text)
         self.assertIn('eligible_routes',response.json())
 
+    def test_legacy_proposal_maintenance_is_skipped_for_tags_and_releases_gmail_mutex(self):
+        from email_agent.infrastructure.gmail.request_policy import sync_lock
+        from email_agent.workers.fill_content import fill_lock
+        api=self.api();organizer=self.app.state.semantic_organizer
+        def legacy(account):
+            with fill_lock(self.root/'data'),sync_lock(account,self.root/'data'):return None
+        for active in (False,True):
+            with self.subTest(tag_active=active):
+                with patch('email_agent.infrastructure.database.continuous_store.ContinuousStore.enabled',return_value=True),patch.object(self.app.state.hybrid_organizer.tag_pipeline.evidence,'active',return_value=active),patch.object(organizer,'organize_local',return_value={'processed':0}) as local,patch.object(organizer.store,'supersede_redundant_local_proposals',side_effect=legacy) as cleanup:
+                    response=api.post('/api/organizer/personal/automation-step',json={},headers=self.headers)
+                self.assertEqual(response.status_code,200,response.text)
+                self.assertEqual(local.call_count,int(not active));self.assertEqual(cleanup.call_count,int(not active))
+
     def test_existing_background_owner_immediately_continues_after_a_successful_batch(self):
         import asyncio,time
         from types import SimpleNamespace
@@ -94,3 +107,33 @@ class HybridAPITests(Base):
         self.assertEqual([c[0] for c in cloud[:4]],['personal','university','personal','university'])
         self.assertTrue(any(c[3] for c in cloud),'Slow local work must not block the cloud lane')
         self.assertLess(cloud[3][2]-cloud[0][2],3)
+
+    def test_inbox_and_progress_gets_do_not_reconcile_or_write_the_queue(self):
+        api=self.api();store=self.app.state.hybrid_store
+        with store.connect() as db:before=[tuple(row) for row in db.execute('SELECT * FROM hybrid_tasks ORDER BY account_id,message_id')]
+        with patch.object(store,'reconcile_other',side_effect=AssertionError('GET must not run queue reconciliation')):
+            for account in ('personal','university'):
+                for route in ('/api/hybrid/'+account+'/other','/api/category-mailbox/'+account+'/other?state=all'):
+                    result=api.get(route);self.assertEqual(result.status_code,200,result.text)
+        with store.connect() as db:self.assertEqual([tuple(row) for row in db.execute('SELECT * FROM hybrid_tasks ORDER BY account_id,message_id')],before)
+
+    def test_progress_journal_queries_use_indexes_without_changing_history_counts(self):
+        api=self.api();store=self.app.state.hybrid_store
+        with store.connect() as db:
+            for account,message,before,after,created in [
+                ('personal','moved','{"category_id":"other"}','{"category_id":"fixture"}',None),
+                ('personal','moved','{"category_id":"other"}','{"category_id":"fixture"}',None),
+                ('university','foreign','{"category_id":"other"}','{"category_id":"fixture"}',None),
+                ('personal','old','{"category_id":"other"}','{"category_id":"fixture"}','2000-01-01')]:
+                db.execute("INSERT INTO classification_audit(account_id,message_id,before_json,after_json,created_at) VALUES(?,?,?,?,COALESCE(?,CURRENT_TIMESTAMP))",(account,message,before,after,created))
+            db.execute("INSERT INTO hybrid_events(account_id,message_id,event,detail,created_at) VALUES('personal','message','fixture','{}','2099-01-01')")
+            db.execute("INSERT INTO hybrid_events(account_id,event,detail,created_at) VALUES('personal','fixture','{}','2100-01-01')")
+            statements=[("SELECT COUNT(DISTINCT message_id) FROM classification_audit WHERE account_id=? AND created_at>=datetime('now','-1 day') AND json_extract(before_json,'$.category_id') IS NOT json_extract(after_json,'$.category_id') AND json_extract(before_json,'$.category_id')='other' AND json_extract(after_json,'$.category_id')!='other'",'classification_transition_window'),("SELECT MAX(created_at) FROM hybrid_events WHERE account_id=? AND message_id IS NOT NULL",'hybrid_message_activity_window')]
+            for sql,index in statements:
+                plan=' '.join(str(tuple(row)) for row in db.execute('EXPLAIN QUERY PLAN '+sql,('personal',)))
+                self.assertIn(index,plan)
+            before_count=db.execute('SELECT COUNT(*) FROM classification_audit').fetchone()[0]
+        result=store.other_progress('personal',reconcile=False)
+        self.assertEqual(result['moved_24h'],1);self.assertEqual(result['last_activity'],'2099-01-01')
+        store.initialize()
+        with store.connect() as db:self.assertEqual(db.execute('SELECT COUNT(*) FROM classification_audit').fetchone()[0],before_count)

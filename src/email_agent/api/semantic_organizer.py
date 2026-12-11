@@ -57,6 +57,7 @@ def register_organizer_routes(app,service,directory,body_step=None):
                 result=execute(service.store.local_policy,account,payload.enabled,payload.approved)
                 from email_agent.infrastructure.database.continuous_store import ContinuousStore
                 ContinuousStore(service.messages.database_path,service.messages).configure_organization(account,payload.enabled)
+                getattr(app.state,'invalidate_control_snapshot',lambda *_:None)(account)
                 return result
         except SyncBusyError as exc:raise HTTPException(409,'Account busy; retry after the current batch') from exc
 

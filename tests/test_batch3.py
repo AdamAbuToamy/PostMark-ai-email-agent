@@ -442,18 +442,40 @@ class ProviderSecurityTests(Base):
         import importlib.util
         spec=importlib.util.spec_from_file_location('prepare_batch3',Path(__file__).resolve().parents[1]/'scripts'/'prepare_batch3.py')
         module=importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
-        root=self.root/'offline'
-        (root/'data').mkdir(parents=True)
-        repo=SQLiteMessageRepository(root/'data'/'email_agent.db'); repo.initialize()
-        repo.save(EmailMessage('retained','personal','Shop','Order confirmation'))
-        classifier=build_classifier(repo)
-        classifier.classify(repo.get('personal','retained'))
-        classifier.assignments.set_local_state('personal','retained','done')
-        (root/'tokens').mkdir(); token=root/'tokens'/'personal.json'; token.write_text('untouched-token')
-        target,count=module.prepare(root)
-        self.assertGreaterEqual(count,2)
-        self.assertEqual(token.read_text(),'untouched-token')
-        self.assertEqual(SQLiteMessageCategoryRepository(repo.database_path).message_details('personal','retained')['local_state'],'done')
-        with closing(sqlite3.connect(target/'email_agent.db')) as backup:
-            self.assertEqual(backup.execute("SELECT state FROM local_message_state").fetchone()[0],'done')
-        self.assertEqual(target.stat().st_mode & 0o777,0o700)
+        maintenance=Path(__file__).resolve().parents[1]/'.runtime/maintenance'
+        maintenance.mkdir(parents=True,exist_ok=True)
+        # Snapshot capacity checks require a disk-backed fixture, not /tmp tmpfs.
+        with tempfile.TemporaryDirectory(prefix='snapshot-test-',dir=maintenance) as fixture_root:
+            root=Path(fixture_root)/'offline'
+            (root/'data').mkdir(parents=True)
+            repo=SQLiteMessageRepository(root/'data'/'email_agent.db'); repo.initialize()
+            repo.save(EmailMessage('retained','personal','Shop','Order confirmation'))
+            classifier=build_classifier(repo)
+            classifier.classify(repo.get('personal','retained'))
+            classifier.assignments.set_local_state('personal','retained','done')
+            (root/'tokens').mkdir(); token=root/'tokens'/'personal.json'; token.write_text('untouched-token')
+            from email_agent.infrastructure.database.snapshot_registry import SnapshotRegistry
+            # Newly created private fixtures have no external owners. Inject the
+            # process-inspection port so this test does not require root access.
+            with patch('email_agent.infrastructure.database.snapshot_registry.SnapshotRegistry',side_effect=lambda project:SnapshotRegistry(project,reference_check=lambda path:[])):
+                target,count=module.prepare(root)
+            self.assertGreaterEqual(count,2)
+            self.assertEqual(token.read_text(),'untouched-token')
+            self.assertEqual(SQLiteMessageCategoryRepository(repo.database_path).message_details('personal','retained')['local_state'],'done')
+            from email_agent.infrastructure.database.snapshot_registry import SnapshotRegistry,checksum
+            record=next(r for r in SnapshotRegistry(root).records() if r['path']==str(target/'email_agent.db'))
+            self.assertEqual(record['state'],'archived');self.assertTrue(record['verified'])
+            self.assertFalse((target/'email_agent.db').exists())
+            import sys,io
+            from contextlib import redirect_stdout
+            restore_spec=importlib.util.spec_from_file_location('verified_restore_fixture',Path(__file__).resolve().parents[1]/'scripts'/'snapshot_storage.py')
+            restore=importlib.util.module_from_spec(restore_spec);restore_spec.loader.exec_module(restore)
+            restore.__file__=str(root/'scripts'/'snapshot_storage.py')
+            restored=root/'.runtime/maintenance/restored/email_agent.db'
+            with patch.object(sys,'argv',['snapshot_storage','restore','--id',record['id'],'--output',str(restored)]),redirect_stdout(io.StringIO()):restore.main()
+            self.assertEqual(checksum(restored),record['sha256'])
+            with closing(sqlite3.connect(restored.as_uri()+'?mode=ro',uri=True)) as backup:
+                self.assertEqual(backup.execute("SELECT state FROM local_message_state").fetchone()[0],'done')
+                self.assertEqual(backup.execute('SELECT COUNT(*) FROM messages').fetchone()[0],1)
+                self.assertEqual(backup.execute('PRAGMA quick_check').fetchone()[0],'ok')
+            self.assertEqual(target.stat().st_mode & 0o777,0o700)

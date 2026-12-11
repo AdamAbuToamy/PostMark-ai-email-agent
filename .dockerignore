@@ -1,0 +1,25 @@
+# Allowlist: secrets, mailbox DBs, local runtime, backups and Git never enter builds.
+**
+!Dockerfile
+!requirements-runtime.txt
+!requirements-server.lock
+!src/
+!src/**
+!scripts/
+!scripts/server_*.py
+!frontend/
+!frontend/**
+frontend/node_modules/
+frontend/dist/
+**/__pycache__/
+**/*.pyc
+**/*.db
+**/*.sqlite*
+**/.env*
+**/credentials*.json
+**/tokens/
+**/*.before*
+**/*.backup
+**/.npmrc
+**/.netrc
+**/.pypirc

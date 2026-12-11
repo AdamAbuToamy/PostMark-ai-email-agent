@@ -7,6 +7,7 @@ No Gemini, labels, send, cleanup worker, interactive OAuth or permission changes
 import argparse
 import json
 from pathlib import Path
+from email_agent.infrastructure.runtime_paths import project_root
 from email_agent.application.content_review import ContentReview
 from email_agent.infrastructure.database.content_review_store import SQLiteContentReviewStore
 from email_agent.infrastructure.database.message_repository import SQLiteMessageRepository
@@ -36,7 +37,7 @@ def main():
     parser.add_argument('--retry-failed',action='store_true')
     args=parser.parse_args()
     if not 1<=args.limit<=200 or not 0<=args.read_cap<=10:parser.error('Use limit1–200 and read-cap0–10')
-    root=Path(__file__).resolve().parents[3]
+    root=project_root()
     with sync_lock(args.account,root/'data'):
         service=build(root)
         print(json.dumps(service.run(args.account,args.limit,args.read_cap,args.retry_failed)))

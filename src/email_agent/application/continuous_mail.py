@@ -3,6 +3,15 @@ from typing import Protocol
 import time
 
 
+class MailboxAuthorizationRequired(PermissionError):
+    """Saved mail remains usable; remote reads need renewed user authorization."""
+    pause_work=True
+
+    def __init__(self,revision='missing'):
+        super().__init__('Reconnect Gmail to receive new mail')
+        self.revision=revision
+
+
 class MailWork(Protocol):
     def enabled(self,account:str)->bool: ...
     def seed(self,account:str)->None: ...

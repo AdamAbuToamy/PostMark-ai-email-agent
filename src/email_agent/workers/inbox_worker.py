@@ -6,13 +6,14 @@ import sqlite3
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from email_agent.infrastructure.runtime_paths import project_root
 
 from email_agent.main import build_reader
 from email_agent.infrastructure.database.message_repository import (
     SQLiteMessageRepository,
 )
 
-PROJECT_ROOT = Path(__file__).resolve().parents[3]
+PROJECT_ROOT = project_root()
 DATABASE_PATH = PROJECT_ROOT / "data" / "email_agent.db"
 STATE_PATH = PROJECT_ROOT / "data" / "worker_state.db"
 

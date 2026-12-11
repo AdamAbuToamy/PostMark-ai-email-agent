@@ -1,0 +1,118 @@
+name: Server container
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  regression:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: browser/package-lock.json
+      - run: pip install -r requirements-runtime.txt -c requirements-server.lock
+      - run: npm ci --prefix browser --no-audit --no-fund
+      - run: npx playwright install --with-deps chromium
+        working-directory: browser
+      - name: Allow only the CI Chromium binaries to create their sandbox
+        # Ubuntu 24.04 AppArmor blocks downloaded Chromium user namespaces.
+        # Keep chromiumSandbox:true; do not change host-wide sysctl protections.
+        # https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md
+        run: |
+          sudo tee /etc/apparmor.d/postmark-ci-chromium > /dev/null <<EOF
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile postmark-ci-chromium ${HOME}/.cache/ms-playwright/**/chrome{,-headless-shell} flags=(unconfined) {
+            userns,
+          }
+          EOF
+          sudo apparmor_parser -r /etc/apparmor.d/postmark-ci-chromium
+      - name: Verify sandboxed Chromium can launch on this runner
+        working-directory: browser
+        run: >-
+          node --input-type=module -e
+          "import {chromium} from 'playwright';
+          const browser = await chromium.launch({headless:true,chromiumSandbox:true});
+          await browser.close();"
+      - name: Complete synthetic Python regression suite
+        env:
+          PYTHONPATH: src:tests
+          PYTHONUTF8: '1'
+          PYTHONWARNINGS: ignore::ResourceWarning
+          TEST_SHARD: ${{ matrix.shard }}
+        run: |
+          python - <<'PY'
+          import hashlib, os, sys, unittest
+          def flatten(suite):
+              for test in suite:
+                  if isinstance(test, unittest.TestSuite):
+                      yield from flatten(test)
+                  else:
+                      yield test
+          tests = list(flatten(unittest.defaultTestLoader.discover('tests')))
+          shard = int(os.environ['TEST_SHARD'])
+          selected = [test for test in tests if int(hashlib.sha256(test.id().encode()).hexdigest(), 16) % 2 == shard]
+          print(f'Full suite: {len(tests)} tests; shard {shard}: {len(selected)}', flush=True)
+          result = unittest.TextTestRunner(verbosity=1).run(unittest.TestSuite(selected))
+          sys.exit(not result.wasSuccessful())
+          PY
+  synthetic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reject tracked secrets and mailbox storage
+        run: |
+          python3 - <<'PY'
+          from pathlib import PurePosixPath
+          import subprocess
+          files = subprocess.check_output(['git', 'ls-files', '-z']).decode().split('\0')
+          forbidden = []
+          for name in filter(None, files):
+              path = PurePosixPath(name)
+              private_dir = bool(set(path.parts) & {'tokens', 'storage', 'data', '.runtime', '.aws'})
+              private_name = path.name in {'credentials.json', 'token.json', '.env'}
+              private_env = path.name.startswith('.env.') and path.name != '.env.example'
+              database = path.suffix in {'.db', '.sqlite', '.sqlite3'} or name.endswith(('-wal', '-shm', '-journal'))
+              if private_dir or private_name or private_env or database:
+                  forbidden.append(name)
+          if forbidden:
+              raise SystemExit('Private files must not be tracked: ' + ', '.join(forbidden))
+          print('No tracked mailbox stores, OAuth tokens or private environment files')
+          PY
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements-runtime.txt -c requirements-server.lock
+      - name: Server authentication, approvals, WAL recovery and credential safety
+        run: >-
+          PYTHONPATH=src:tests python -m unittest
+          test_server_security test_server_approval_flow test_server_backup test_server_oauth
+          test_gmail_reconnect test_credential_persistence test_promotional_cleanup
+          test_bulk_mail test_mail_recovery -q
+      - name: Prepare synthetic storage and explicit private HTTPS origin
+        run: |
+          python3 scripts/server_init.py
+          printf '\nEMAIL_AGENT_PUBLIC_ORIGIN=https://postmark.synthetic.ts.net\n' >> .env
+      - run: docker compose config --quiet
+      - run: docker compose build
+      - run: docker compose run --rm agent python scripts/server_demo.py
+      - run: docker compose up -d --wait --wait-timeout 240
+      - run: docker compose exec -T agent python scripts/server_smoke.py
+      - name: Preserve diagnostics
+        if: failure()
+        run: docker compose logs --tail 100 agent
+      - run: docker compose down
+        if: always()

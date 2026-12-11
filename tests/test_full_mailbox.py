@@ -125,7 +125,7 @@ class FullMailboxTests(unittest.TestCase):
         self.classifier.classify(message)
         with self.cleanup.connect() as db,db:
             db.execute("INSERT INTO cleanup_protections(account_id,scope,identity,reason) VALUES('personal','message','old','Historical discovery; no historical cleanup approval')")
-            db.execute("INSERT INTO cleanup_policy VALUES('personal',1,'automatic','[]','r',0,?,1,NULL)",(message.internal_date_ms+100,))
+            db.execute("INSERT INTO cleanup_policy(account_id,enabled,mode,exclusions,revision,watermark,enabled_at_ms,approved_at,paused_reason) VALUES('personal',1,'automatic','[]','r',0,?,1,NULL)",(message.internal_date_ms+100,))
         cleanup=PromotionalCleanup(self.messages,self.classifier.assignments,self.cleanup,Mock(),lambda a:True)
         service=MailManagement(self.messages,self.classifier,cleanup,Mock(),Mock())
         self.assertEqual(service.evaluate('personal','old')['verdict'],'eligible')
@@ -139,7 +139,7 @@ class FullMailboxTests(unittest.TestCase):
         body='Special discount sale on clothing. Shop now.'
         self.messages.record_search_content('personal','future',body,complete=True);self.classifier.classify(message)
         with self.cleanup.connect() as db,db:
-            db.execute("INSERT INTO cleanup_policy VALUES('personal',1,'automatic','[]','r',0,0,1,NULL)")
+            db.execute("INSERT INTO cleanup_policy(account_id,enabled,mode,exclusions,revision,watermark,enabled_at_ms,approved_at,paused_reason) VALUES('personal',1,'automatic','[]','r',0,0,1,NULL)")
             db.execute("INSERT INTO cleanup_items(account_id,message_id,revision,status) VALUES('personal','future','r','skipped')")
             db.execute("INSERT INTO cleanup_protections(account_id,scope,identity,reason) VALUES('personal','message','future','Semantic sensitivity or unresolved meaning; retain for organization')")
         provider=Mock();cleanup=PromotionalCleanup(self.messages,self.classifier.assignments,self.cleanup,provider,lambda a:True)
@@ -176,7 +176,7 @@ class FullMailboxTests(unittest.TestCase):
             self.add(str(i),'Independent unfamiliar report',sender=f'participant{i}@example.test')
             self.messages.record_search_content('personal',str(i),'The expedition specimen archive is available for independent scientific review.',complete=True)
         def result(system,data,schema):
-            return json.dumps(dict(frames=[dict(id=m['id'],category_id=None,primary_intent='Experimental archives',message_type='Specimen note',status=None,entity=None,sensitivities=['personal'],confidence=.94,evidence=[dict(field='excerpt',quote='The expedition specimen archive is available')],attributes=[],related_ids=[]) for m in data['messages']],changes=[]))
+            return json.dumps(dict(frames=[dict(id=m['id'],category_id=None,primary_intent='Experimental archives',message_type='Specimen note',status=None,entity=None,sensitivities=['personal'],confidence=.94,evidence=[dict(field='excerpt',quote='The expedition specimen archive is available')],attributes=[dict(key='category_name',value='Experimental archives'),dict(key='category_scope',value='Scientific specimen archives and review correspondence')],related_ids=[]) for m in data['messages']],changes=[]))
         self.model.generate_organization.side_effect=result
         self.store.local_policy('personal',True,True)
         scope=self.engine.preview(['personal'],1,2,content_mode='full');self.engine.run(scope['id'],True)

@@ -29,6 +29,8 @@ class Tool:
 TOOLS = {
     "search_messages": Tool({"search": str, "category": str, "state": str, "label": str, "classification": str, "offset": int, "limit": int}),
     "list_categories": Tool({}),
+    "agent_status": Tool({}),
+    "read_message": Tool({"message_ids": list}),
     "review_spam": Tool({}),
     "list_subscriptions": Tool({}),
     "classify_orders": Tool({"sender": str}, True),
@@ -57,7 +59,7 @@ def validate_tool(name, args):
         ids = args["message_ids"]
         if not 1 <= len(ids) <= 20 or len(set(str(i) for i in ids)) != len(ids) or any(not isinstance(i, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,256}", i) for i in ids):
             raise ValueError("Select 1-20 distinct message IDs")
-    required = {"propose_category": {"category_id", "name", "reason"}, "create_category": {"category_id", "name", "reason"}, "approve_category": {"proposal_id"}, "assign_messages": {"message_ids", "category_id"}, "set_status": {"message_ids", "state"}, "trash_messages": {"message_ids"}, "restore_message": {"message_ids"}}
+    required = {"read_message": {"message_ids"}, "propose_category": {"category_id", "name", "reason"}, "create_category": {"category_id", "name", "reason"}, "approve_category": {"proposal_id"}, "assign_messages": {"message_ids", "category_id"}, "set_status": {"message_ids", "state"}, "trash_messages": {"message_ids"}, "restore_message": {"message_ids"}}
     if required.get(name, set()) - set(args):
         raise ValueError("Required tool argument missing")
     if "state" in args and args["state"] not in (("new", "done") if name == "set_status" else ("new", "done", "all")):
@@ -78,9 +80,10 @@ def validate_tool(name, args):
 class Chat:
     MAX_TOOLS = 4
 
-    def __init__(self, messages, management, assignments, store: ChatStore, remote=None):
+    def __init__(self, messages, management, assignments, store: ChatStore, remote=None, status_reader=None, content_reader=None):
         self.messages, self.management, self.assignments, self.store = messages, management, assignments, store
         self.remote = remote
+        self.status_reader, self.content_reader = status_reader, content_reader
 
     def run(self, account, text, context=None, plan=None, processor="local", reply=None):
         self.management.validate_account(account)
@@ -133,6 +136,15 @@ class Chat:
         if deadline is not None and time.monotonic() >= deadline:
             raise ValueError("Tool scheduling deadline reached")
         tool = validate_tool(name, args)
+        if name == "agent_status":
+            if self.status_reader is None: raise ValueError("Agent status unavailable")
+            return {"agent_status": self.status_reader(account)}
+        if name == "read_message":
+            if self.content_reader is None: raise ValueError("Message content unavailable")
+            if len(args["message_ids"]) != 1: raise ValueError("Read one message at a time")
+            id = args["message_ids"][0]
+            self.management.details(account, id)
+            return {"message_details": self.content_reader(account, id)}
         if name == "list_categories":
             return {"categories": self.management.categories(account)}
         if name == "search_messages":

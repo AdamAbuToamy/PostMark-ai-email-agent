@@ -29,7 +29,13 @@ class Confirmation(BaseModel):
     confirmation:str=Field(default='',max_length=100)
 
 def register_bulk_mail(app,messages,gmail,cleanup,actions):
-    store=SQLiteBulkMailStore(messages.database_path,actions.actions)
+    from email_agent.application.category_registry import CategoryRegistry
+    from email_agent.infrastructure.database.sqlite_category_repository import SQLiteCategoryRepository
+    registry=CategoryRegistry(SQLiteCategoryRepository(messages.database_path.parent/'categories.db'))
+    def category_scope(account,category):
+        catalog=registry.categories(account)
+        return [category,*[c['id'] for c in catalog if c.get('parent_id')==category and c.get('publication_state')=='published']]
+    store=SQLiteBulkMailStore(messages.database_path,actions.actions,category_scope)
     def protect(account,message,decision,operation,implicit):
         # Removing Trash from this assessment does not waive content/user protection.
         candidate=replace(message,label_ids=tuple(v for v in message.label_ids or () if v not in ('TRASH','SPAM')) if message.label_ids is not None else None)
@@ -40,7 +46,7 @@ def register_bulk_mail(app,messages,gmail,cleanup,actions):
     def allowed(account,operation):
         cap=gmail.capabilities(account)
         return bool(cap.get('gmail_permanent_delete') if operation=='delete' else cap.get('gmail_modify'))
-    service=BulkMail(messages,actions.assignments,store,lambda account,operation:gmail.delete_actions(account) if operation=='delete' else gmail.actions(account),allowed,protect,actions.operation_lock or (lambda account:nullcontext()))
+    service=BulkMail(messages,actions.assignments,store,lambda account,operation:gmail.delete_actions(account) if operation=='delete' else gmail.actions(account),allowed,protect,actions.operation_lock or (lambda account:nullcontext()),on_decided=getattr(actions,'on_decided',None))
     def call(account,operation,*args):
         if account not in ('personal','university'):raise HTTPException(400,'Unknown account')
         try:return operation(account,*args)
@@ -67,4 +73,7 @@ def register_bulk_mail(app,messages,gmail,cleanup,actions):
     @app.post('/api/bulk-mail/{account}/{id}/reconcile')
     def reconcile(account:str,id:str,request:Request):
         authorize_local_change(request);return call(account,service.reconcile,id)
+    @app.post('/api/bulk-mail/{account}/{id}/restore-preview')
+    def restore_preview(account:str,id:str,request:Request):
+        authorize_local_change(request);return call(account,service.restore_preview,id)
     app.state.bulk_mail=service

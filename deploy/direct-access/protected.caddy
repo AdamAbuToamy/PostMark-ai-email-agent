@@ -1,0 +1,51 @@
+# Authentication covers the interface, static assets, docs, and every API route.
+route {
+    header {
+        Cache-Control "no-store"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "same-origin"
+    }
+
+    @wrongHost not host {$POSTMARK_HOST}
+    respond @wrongHost "Untrusted host" 403
+
+    @crossSite header Sec-Fetch-Site cross-site
+    respond @crossSite "Cross-site requests are not allowed" 403
+
+    @wrongOrigin {
+        header Origin *
+        not header Origin https://{$POSTMARK_HOST}
+    }
+    respond @wrongOrigin "Untrusted origin" 403
+
+    @unsafeWithoutOrigin {
+        not method GET HEAD OPTIONS
+        not header Origin https://{$POSTMARK_HOST}
+    }
+    respond @unsafeWithoutOrigin "A same-origin request is required" 403
+
+    basic_auth bcrypt Postmark {
+        owner {$POSTMARK_ADMIN_HASH}
+    }
+
+    request_body {
+        max_size 10MB
+    }
+
+    # Preserve the existing application's loopback and per-action CSRF boundary.
+    # Only authenticated, origin-checked requests reach this translation.
+    reverse_proxy {$POSTMARK_UPSTREAM:127.0.0.1:8000} {
+        header_up Host 127.0.0.1:8000
+        header_up Origin http://127.0.0.1:8000
+        header_up -Authorization
+        header_up -Forwarded
+        header_up -X-Forwarded-For
+        header_up -X-Forwarded-Proto
+        header_up -X-Forwarded-Host
+        header_up -Tailscale-User-Login
+        header_up -Tailscale-User-Name
+        header_up -Tailscale-User-Profile-Pic
+        header_down Cache-Control no-store
+    }
+}

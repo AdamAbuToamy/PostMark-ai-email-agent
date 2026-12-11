@@ -19,6 +19,8 @@ def register_category_routes(app, project_root: Path):
         project_root / "data" / "categories.db"
     )
     registry = CategoryRegistry(repository)
+    # Schema and defaults are startup work; GET requests must remain read-only.
+    registry.initialize()
 
     def authorize_change(request: Request):
         if request.headers.get("X-Email-Agent-Action") != "category-review":
@@ -57,7 +59,9 @@ def register_category_routes(app, project_root: Path):
     def approve_proposal(proposal_id: int, request: Request):
         authorize_change(request)
 
-        if not registry.approve(proposal_id):
+        try:approved=registry.approve(proposal_id)
+        except ValueError as exc:raise HTTPException(409,str(exc)) from exc
+        if not approved:
             raise HTTPException(409, "Proposal is not pending")
 
         return {"id": proposal_id, "status": "approved"}

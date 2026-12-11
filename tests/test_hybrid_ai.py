@@ -34,9 +34,9 @@ class HybridTests(unittest.TestCase):
         elif provider!='ollama':self.hybrid.grant('personal',provider,[model],10,300000,60000,100,'Explicit fixture consent')
         return cap
     def inference(self,failures,preference='cloud'):
-        self.cap('gemini',.99);self.cap('groq',.98);self.cap('openrouter',.97);self.cap('cerebras',.96);self.cap('ollama',.95)
+        self.cap('gemini',.99);self.cap('groq',.98);self.cap('mistral',.97);self.cap('ollama',.95)
         self.providers={}
-        for p in ('gemini','groq','openrouter','cerebras','ollama'):
+        for p in ('gemini','groq','mistral','ollama'):
             mock=Mock();mock.analyze.side_effect=failures[p] if p in failures else lambda m,s,d,c,**kwargs:InferenceResult('{}',m.provider,m.model,{},.1)
             self.providers[p]=mock
         return HybridInference(self.hybrid,self.providers.__getitem__).run('personal','fixture-key',['message'],SYSTEM,{},SCHEMA,'en',preference)[0]
@@ -44,14 +44,26 @@ class HybridTests(unittest.TestCase):
         result=self.inference({'gemini':ModelFailure('provider_rate_limited','limited',429)})
         self.assertEqual(result.provider,'groq');self.assertFalse(self.hybrid.healthy('gemini','evaluated-fixture'))
         self.providers['gemini'].analyze.assert_called_once()
-    def test_groq_429_routes_to_zero_price_verified_openrouter(self):
+    def test_groq_413_token_quota_uses_authorized_fallback_and_preserves_cooldown(self):
+        transport=JSONTransport('https://api.groq.com/openai/v1');transport.last_capacity={}
+        failure=transport._failure({'error':{'type':'tokens','code':'rate_limit_exceeded','message':'Private fixture content; token quota exceeded'}},413)
+        failure.retry_after=50
+        self.assertEqual(failure.http_status,413)
+        self.assertNotIn('Private fixture',str(failure.diagnostic()))
+        result=self.inference({'gemini':ModelFailure('model_unavailable','404',404),'groq':failure})
+        self.assertEqual(result.provider,'mistral')
+        self.assertFalse(self.hybrid.healthy('groq','evaluated-fixture'))
+        ordinary=transport._failure({'error':{'code':'payload_too_large'}},413)
+        self.assertEqual(ordinary.state,'provider_request_rejected')
+
+    def test_groq_429_routes_to_independently_authorized_mistral(self):
         result=self.inference({'gemini':ModelFailure('model_unavailable','404',404),'groq':ModelFailure('provider_rate_limited','429',429)})
-        self.assertEqual(result.provider,'openrouter')
-    def test_openrouter_unavailable_routes_to_cerebras(self):
-        self.cap('openrouter',.98);self.cap('cerebras',.97)
-        a,b=Mock(),Mock();a.analyze.side_effect=ModelFailure('provider_unavailable','503',503);b.analyze.return_value=InferenceResult('{}','cerebras','evaluated-fixture',{},.1)
-        result,_=HybridInference(self.hybrid,{'openrouter':a,'cerebras':b}.__getitem__).run('personal','scope',['m'],SYSTEM,{},SCHEMA,'en','cloud')
-        self.assertEqual(result.provider,'cerebras')
+        self.assertEqual(result.provider,'mistral')
+    def test_gemini_unavailable_routes_to_groq(self):
+        self.cap('gemini',.98);self.cap('groq',.97)
+        a,b=Mock(),Mock();a.analyze.side_effect=ModelFailure('provider_unavailable','503',503);b.analyze.return_value=InferenceResult('{}','groq','evaluated-fixture',{},.1)
+        result,_=HybridInference(self.hybrid,{'gemini':a,'groq':b}.__getitem__).run('personal','scope',['m'],SYSTEM,{},SCHEMA,'en','cloud')
+        self.assertEqual(result.provider,'groq')
     def test_cloud_503_falls_back_local_and_retry_after_is_persistent(self):
         cloud=self.cap('gemini',.99);local=self.cap('ollama');failure=ModelFailure('provider_unavailable','503',503);failure.retry_after=720
         a,b=Mock(),Mock();a.analyze.side_effect=failure;b.analyze.return_value=InferenceResult('{}','ollama',local.model,{},.1)
@@ -79,8 +91,8 @@ class HybridTests(unittest.TestCase):
         id=self.hybrid.reserve('personal',model,'one',['m'],100,100);self.hybrid.finish(id,'failed',error=ModelFailure('authentication_failed','invalid',401))
         self.assertFalse(self.hybrid.healthy('groq',model.model))
         with self.hybrid.connect() as db:self.assertEqual(db.execute("SELECT disabled FROM hybrid_health WHERE provider='groq'").fetchone()[0],1)
-        other=self.cap('cerebras');id=self.hybrid.reserve('personal',other,'two',['m'],100,100);self.hybrid.finish(id,'failed',error=ModelFailure('malformed_output','bad schema'))
-        with self.hybrid.connect() as db:self.assertEqual(db.execute("SELECT last_error FROM hybrid_health WHERE provider='cerebras'").fetchone()[0],'malformed_output')
+        other=self.cap('mistral');id=self.hybrid.reserve('personal',other,'two',['m'],100,100);self.hybrid.finish(id,'failed',error=ModelFailure('malformed_output','bad schema'))
+        with self.hybrid.connect() as db:self.assertEqual(db.execute("SELECT last_error FROM hybrid_health WHERE provider='mistral'").fetchone()[0],'malformed_output')
     def test_restart_never_replays_a_completed_or_unknown_attempt(self):
         model=self.cap();self.hybrid.reserve('personal',model,'one',['m'],100,100)
         restarted=SQLiteHybridStore(self.path);restarted.initialize()
@@ -133,7 +145,8 @@ class HybridTests(unittest.TestCase):
         adapter.http.request.return_value={'choices':[{'finish_reason':'length','message':{'content':'{}'}}]}
         with self.assertRaises(ModelFailure):adapter.analyze(ModelCapability('openrouter','fixture:free',8192),SYSTEM,{},SCHEMA)
     def test_free_discovery_rejects_nonzero_request_fees_and_unknown_pricing(self):
-        adapter=OpenAICompatibleProvider('openrouter','fixture');adapter.http=Mock();adapter.http.request.return_value={'data':[{'id':'zero:free','pricing':{'prompt':'0','completion':'0'}},{'id':'fee:free','pricing':{'prompt':'0','completion':'0','request':'0.1'}},{'id':'unknown:free'}]}
+        adapter=OpenAICompatibleProvider('openrouter','fixture');adapter.http=Mock();listing={'data':[{'id':'zero:free','pricing':{'prompt':'0','completion':'0'}},{'id':'fee:free','pricing':{'prompt':'0','completion':'0','request':'0.1'}},{'id':'unknown:free'}]}
+        adapter.http.request.side_effect=[{'data':{'is_free_tier':True}},listing]
         self.assertEqual([m['free'] for m in adapter.discover()],[True,False,False])
     def test_ollama_cloud_proxy_and_context_truncation_are_forbidden(self):
         provider=LocalModelProvider();provider.http=Mock();provider.http.request.return_value={'models':[{'name':'remote:cloud'},{'name':'hidden','remote_host':'https://cloud.example'},{'name':'installed','digest':'abc'}]}
@@ -184,6 +197,7 @@ class HybridTests(unittest.TestCase):
     def test_observed_category_meaning_is_derived_from_own_current_frames(self):
         fixture.LocalAgentTests.prepare(self)
         with self.hybrid.connect() as db:db.execute("UPDATE mail_work SET status='done' WHERE stage='local'")
+        with self.hybrid.connect() as db:db.execute("UPDATE semantic_frames SET payload=json_set(payload,'$.document_quality_verified',1) WHERE account_id='personal'")
         own=next(c for c in self.store.model_catalog('personal') if c['id']=='other')
         other=next(c for c in self.store.model_catalog('university') if c['id']=='other')
         self.assertIn('Field report',own['observed_types']);self.assertEqual(other['observed_types'],[])
@@ -199,18 +213,20 @@ class HybridTests(unittest.TestCase):
         self.assertIsNone(self.hybrid.other_progress('personal')['last_activity'])
         self.hybrid.task('personal','personal-0','waiting_cloud','Waiting for an authorized model')
         self.assertIsNotNone(self.hybrid.other_progress('personal')['last_activity'])
-    def test_mixed_language_input_requires_each_script_to_be_evaluated(self):
+    def test_primary_accepts_mixed_scripts_but_rich_tasks_require_measured_languages(self):
         from email_agent.application.hybrid_ai import message_languages
         model=self.cap();self.hybrid.register(replace(model,quality={'en':1,'he':.5}))
         languages=message_languages('Thank you. '*20+'נדחה')
-        self.assertIn('en',languages);self.assertIn('he',languages);self.assertEqual(ModelRouter(self.hybrid).select('personal',languages,100),[])
+        self.assertIn('en',languages);self.assertIn('he',languages)
+        self.assertTrue(ModelRouter(self.hybrid).select('personal',languages,100))
+        self.assertEqual(ModelRouter(self.hybrid).select('personal',languages,100,complexity='taxonomy'),[])
     def test_local_endpoint_cannot_silently_proxy_a_cloud_model(self):
         provider=LocalModelProvider();provider.http=Mock();provider.http.request.return_value={'model_info':{'general.architecture':'remote'},'remote_model':'external-model'}
-        with patch('pathlib.Path.read_text',return_value='MemAvailable: 6000000 kB'):
+        with patch('email_agent.infrastructure.ai.resource_monitor.resources.snapshot',return_value={'linux_available_bytes':6*1024**3}):
             with self.assertRaises(ModelFailure) as error:provider.analyze(ModelCapability('ollama','looks-local',16384),SYSTEM,{'messages':[{'id':'m0'}],'catalog':[]},SCHEMA)
         self.assertEqual(error.exception.state,'local_model_not_verified');provider.http.request.assert_called_once()
     def test_each_provider_can_publish_a_new_semantic_category_and_preserve_manual(self):
-        for provider in ('ollama','gemini','groq','openrouter','cerebras','mistral','openai'):
+        for provider in ('ollama','gemini','groq','mistral'):
             with self.subTest(provider=provider):
                 # Independent databases ensure no provider inherits another's
                 # accepted frame, classification or prior category approval.
@@ -218,12 +234,12 @@ class HybridTests(unittest.TestCase):
                 try:case.assert_provider_publication(provider)
                 finally:case.doCleanups()
     def assert_provider_publication(self,provider):
-        cap=self.cap(provider);self.seed();self.store.local_policy('personal',True,True,'Explicit fixture consent')
+        cap=replace(self.cap(provider),task_quality={l:{'taxonomy':1,'document':1} for l in ('en','he','ar')});self.hybrid.register(cap,time.time()+86400);self.seed();self.store.local_policy('personal',True,True,'Explicit fixture consent')
         for i in range(4):self.messages.record_search_content('personal',f'personal-{i}','Habitat sampling report from this expedition. Independent environmental survey observations.',complete=True)
         self.classifier.manual('personal','personal-3','other','User explicitly chose Other')
         model=Mock()
         def analyze(m,system,data,schema,timeout=85):
-            return InferenceResult(json.dumps(dict(frames=[dict(id=v['id'],category_id=None,primary_intent='Field research',message_type='Field report',status=None,entity=None,sensitivities=['personal'],confidence=.96,evidence=[dict(field='excerpt',quote='Habitat sampling report from this expedition.')],attributes=[],related_ids=[]) for v in data['messages']],changes=[])),provider,m.model,{},.1)
+            return InferenceResult(json.dumps(dict(frames=[dict(id=v['id'],category_id=None,primary_intent='Field research',message_type='Field report',status=None,entity=None,sensitivities=['personal'],confidence=.96,evidence=[dict(field='excerpt',quote='Habitat sampling report from this expedition.')],attributes=[dict(key='category_name',value='Field research'),dict(key='category_scope',value='Field studies and expedition correspondence')],related_ids=[]) for v in data['messages']],changes=[])),provider,m.model,{},.1)
         model.analyze.side_effect=analyze;agent=HybridOrganizer(self.hybrid,self.engine,lambda _:model)
         for _ in range(3):agent.step('personal')
         self.engine.organize_local('personal',200)
@@ -248,16 +264,17 @@ class HybridTests(unittest.TestCase):
         self.assertNotIn('queued-16',self.hybrid.select('personal',12))
         agent=HybridOrganizer(self.hybrid,self.engine,Mock())
         agent.refresh_eligibility('personal',100)
-        self.assertEqual(self.hybrid.select('personal',1),['queued-16'])
+        self.assertEqual(set(self.hybrid.select('personal',100)),{f'queued-{i:02d}' for i in range(17)})
         with self.hybrid.connect() as db:
             task=db.execute("SELECT reason,provider FROM hybrid_tasks WHERE message_id='queued-16'").fetchone()
         self.assertEqual(task['reason'],'Ready for eligible provider');self.assertIsNone(task['provider'])
-    def test_expired_provider_circuit_recovers_only_for_proven_language(self):
+    def test_expired_provider_circuit_recovers_primary_across_languages(self):
         cap=self.cap('mistral',.98)
         self.hybrid.register(replace(cap,quality={'en':.98}),time.time()+86400)
         with self.hybrid.connect() as db:db.execute("INSERT INTO hybrid_health VALUES('mistral','*',1,?,0,'provider_rate_limited')",(time.time()-1,))
         self.assertTrue(ModelRouter(self.hybrid).select('personal','en',100))
-        self.assertEqual(ModelRouter(self.hybrid).select('personal',('en','he'),100),[])
+        self.assertTrue(ModelRouter(self.hybrid).select('personal',('en','he'),100))
+        self.assertEqual(ModelRouter(self.hybrid).select('personal',('en','he'),100,complexity='document'),[])
 
     def test_candidate_enumeration_releases_read_cursor_before_nested_connections(self):
         import sqlite3
@@ -285,6 +302,7 @@ class ProviderConcurrencyTests(unittest.TestCase):
         b=self.hybrid.reserve('personal',cloud,'cloud-task',['cloud-message'],100,100)
         self.assertFalse(self.hybrid.capacity('gemini'))
         with self.assertRaises(ValueError):self.hybrid.reserve('personal',cloud,'other-cloud-task',['another-message'],100,100)
+        self.add("same","Synthetic lease target")
         with self.hybrid.connect() as db:db.execute("INSERT INTO hybrid_tasks(account_id,message_id,status) VALUES('personal','same','waiting_cloud')")
         self.assertTrue(self.hybrid.claim_messages('personal',['same']))
         self.assertFalse(SQLiteHybridStore(self.path).claim_messages('personal',['same']))

@@ -4,7 +4,7 @@ from contextlib import closing
 from datetime import datetime, timezone, timedelta
 
 DAILY_CALL_LIMIT = 3
-FREE_AUTOMATION_PROVIDERS = frozenset({'gemini','groq','mistral','zai'})
+FREE_AUTOMATION_PROVIDERS = frozenset({'gemini','groq','mistral','zai','cloudflare'})
 
 
 class SQLiteAIQuota:

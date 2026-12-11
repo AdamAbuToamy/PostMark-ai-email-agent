@@ -1,11 +1,12 @@
 from contextlib import closing
 import argparse
-import fcntl
+from email_agent.infrastructure import file_lock as fcntl
 from contextlib import contextmanager
 import json
 import os
 import sqlite3
 from pathlib import Path
+from email_agent.infrastructure.runtime_paths import project_root
 
 from email_agent.application.analyze_inbox import AnalyzeInbox, validate_cached_result
 from email_agent.infrastructure.ai.usage import reserve_call
@@ -14,7 +15,7 @@ from email_agent.infrastructure.gmail.content_reader import GmailContentReader
 from email_agent.main import build_reader
 
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = project_root()
 STATE_DB = ROOT / "data" / "worker_state.db"
 CACHE_DB = ROOT / "data" / "analysis_cache.db"
 MODEL = "gemini-3.5-flash-lite"

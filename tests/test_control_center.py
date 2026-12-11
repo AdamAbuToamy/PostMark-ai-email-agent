@@ -185,10 +185,24 @@ class ControlCenterTests(unittest.TestCase):
             id=db.execute("INSERT INTO hybrid_attempts(account_id,provider,model,task_key,created_at,worker_id,lease_until) VALUES('university','gemini','real-model-fixture','mail-fixture',?,'fixture-worker',?)",(time.time(),time.time()+120)).lastrowid
         with patch.object(self.app.state,'ai_status_snapshot',side_effect=AssertionError('No expensive status query')):
             data=api.get('/api/control/personal?activity_only=true').json()
-            self.assertEqual(data['active'][0]['account'],'university');self.assertEqual(data['active'][0]['worker_id'],'fixture-worker');self.assertEqual(data['state'],'Processing')
+            self.assertEqual(data['active'],[])
+            scoped=api.get('/api/control/university?activity_only=true').json()
+            self.assertEqual(scoped['active'][0]['account'],'university');self.assertEqual(scoped['active'][0]['worker_id'],'fixture-worker');self.assertEqual(scoped['state'],'Processing')
             with store.connect() as db:db.execute('UPDATE hybrid_attempts SET lease_until=? WHERE id=?',(time.time()-1,id))
             self.assertEqual(api.get('/api/control/personal?activity_only=true').json()['active'],[])
         store.finish(id,'interrupted')
         with store.connect() as db:
             r=db.execute('SELECT status,finished_at,lease_until FROM hybrid_attempts WHERE id=?',(id,)).fetchone()
             self.assertEqual(r['status'],'interrupted');self.assertTrue(r['finished_at']);self.assertEqual(r['lease_until'],0)
+
+    def test_tag_control_does_not_call_legacy_status_inventory(self):
+        from unittest.mock import patch
+        api=self.api()
+        self.app.state.tag_pipeline.evidence.activate('personal','Synthetic current-worker status check')
+        with patch.object(self.app.state,'ai_status_snapshot',side_effect=AssertionError('Legacy status must not run')):
+            response=api.get('/api/control/personal')
+        self.assertEqual(response.status_code,200)
+        value=response.json()
+        self.assertEqual(value['activity']['policy'],value['progress']['review']['policy'])
+        self.assertEqual(value['engine']['work']['analyzed'],0)
+        self.assertFalse(value['stale'])

@@ -65,6 +65,7 @@ export function EmailBody({ accountId, messageId }: Props) {
 
   return (
     <div className="email-body-content">
+      {content.source === 'local_copy' && <p className="v5-muted" role="status">Showing saved text. <a href="/settings">Reconnect Gmail in Settings</a> to load formatted content, attachments, and new messages.</p>}
       <div className="email-body-headers">
         <p><strong>From:</strong> {content.sender || 'Unknown'}</p>
         <p><strong>To:</strong> {content.recipient || 'Not specified'}</p>

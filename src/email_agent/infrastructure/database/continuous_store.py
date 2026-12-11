@@ -14,6 +14,17 @@ from email_agent.infrastructure.database.content_fill_store import SQLiteContent
 # A queued recheck does not erase an existing evidenced classification.
 ORGANIZED_SQL="a.status='classified' AND (a.source='manual' OR (c.status='complete' AND json_extract(f.payload,'$.understood')=1 AND json_extract(f.payload,'$.analysis_reason') IS NULL))"
 
+def organization_predicate(db):
+    canonical=bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='canonical_taxonomy_migrations'").fetchone() and db.execute("SELECT 1 FROM canonical_taxonomy_migrations WHERE status='applied'").fetchone())
+    result=("a.category_id!='other' AND ("+ORGANIZED_SQL+")") if canonical else ORGANIZED_SQL
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='tag_pipeline_policy'").fetchone():
+        from email_agent.infrastructure.database.tag_store import assignment_proof_sql
+        from email_agent.application.tag_analysis import VERSION as tag_version
+        active=f"EXISTS(SELECT 1 FROM tag_pipeline_policy tp WHERE tp.account_id=a.account_id AND tp.enabled=1 AND tp.version='{tag_version}')"
+        result='('+result+") AND (a.source='manual' OR NOT "+active+' OR '+assignment_proof_sql(db)+')'
+    return result
+
+
 LOCAL_VERSION=VERSION+':'+SEMANTIC_VERSION+':continuous-2'
 
 
@@ -121,7 +132,7 @@ class ContinuousStore:
                 WHERE m.account_id=? ON CONFLICT(account_id,message_id,stage) DO UPDATE SET fingerprint=excluded.fingerprint,status='pending',attempts=0,wire_attempts=0,due=0,lease=0,error_kind=NULL WHERE mail_work.fingerprint!=excluded.fingerprint''',(LOCAL_VERSION+':policy-'+policy_revision,account))
             # Classification updates of old mail must never authorize historical
             # Trash through the independent future-mail cleanup policy.
-            db.execute("INSERT OR IGNORE INTO cleanup_protections(account_id,scope,identity,reason) SELECT m.account_id,'message',m.message_id,'Historical discovery; no historical cleanup approval' FROM messages m JOIN cleanup_policy p USING(account_id) JOIN automation_accounts a USING(account_id) WHERE m.account_id=? AND m.internal_date_ms<=MAX(p.enabled_at_ms,a.started_ms)",(account,))
+            db.execute("INSERT OR IGNORE INTO cleanup_protections(account_id,scope,identity,reason) SELECT m.account_id,'message',m.message_id,'Historical discovery; no historical cleanup approval' FROM messages m JOIN cleanup_policy p USING(account_id) JOIN automation_accounts a USING(account_id) WHERE m.account_id=? AND p.include_existing=0 AND m.internal_date_ms<=MAX(p.enabled_at_ms,a.started_ms)",(account,))
 
     def claim(self,account,stage):
         now=time.time()
@@ -139,9 +150,12 @@ class ContinuousStore:
             db.execute('INSERT INTO automation_events(account_id,message_id,stage,status,reason) VALUES(?,?,?,?,?)',(item['account_id'],item['message_id'],item['stage'],status,reason))
 
     def failed(self,item,error):
+        from email_agent.application.continuous_mail import MailboxAuthorizationRequired
+        if isinstance(error,MailboxAuthorizationRequired):self.authorization_required(item['account_id'],error.revision)
         if getattr(error,'pause_work',False):
             with self.connect() as db:
-                db.execute("UPDATE mail_work SET status='retry',attempts=MAX(0,attempts-1),due=?,lease=0,error_kind='read_budget_wait' WHERE account_id=? AND message_id=? AND stage=?",(time.time()+120,item['account_id'],item['message_id'],item['stage']))
+                kind='gmail_reconnect_required' if isinstance(error,MailboxAuthorizationRequired) else 'read_budget_wait'
+                db.execute("UPDATE mail_work SET status='retry',attempts=MAX(0,attempts-1),due=?,lease=0,error_kind=? WHERE account_id=? AND message_id=? AND stage=?",(time.time()+120,kind,item['account_id'],item['message_id'],item['stage']))
                 db.execute('UPDATE automation_accounts SET wait_reason=? WHERE account_id=?',(str(error),item['account_id']))
             return
         status=getattr(getattr(error,'resp',None),'status',None)
@@ -174,7 +188,8 @@ class ContinuousStore:
         fingerprint=input_fingerprint(row)
         from email_agent.application.semantic_mail import validated_model_frame
         if validated_model_frame(frame) and frame.get('input_coverage',{}).get('body_complete') and row['input_fingerprint']==fingerprint:
-            status='pending' if frame.get('workflow_needs_escalation') else 'done' if frame.get('understood') and not frame.get('analysis_reason') else 'uncertain'
+            with self.connect() as db:canonical=bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='canonical_taxonomy_migrations'").fetchone() and db.execute("SELECT 1 FROM canonical_taxonomy_migrations WHERE status='applied'").fetchone())
+            status='pending' if frame.get('workflow_needs_escalation') and not canonical else 'done' if frame.get('understood') and not frame.get('analysis_reason') else 'uncertain'
             with self.connect() as db:db.execute("UPDATE mail_work SET status=? WHERE account_id=? AND message_id=? AND stage='semantic' AND status IN ('pending','retry')",(status,account,id))
             return
         missing_workflow=(row['decision']['category_id'] in {'job_applications','orders'} or (row['decision']['category_id']=='bills' and frame.get('message_type')=='Invoice')) and not frame.get('status')
@@ -193,9 +208,24 @@ class ContinuousStore:
     def read_ready(self,account):
         """Do not claim/retry remote items when the shared local wire budget is closed."""
         with self.connect() as db:
-            state=db.execute('SELECT sync_enabled FROM automation_accounts WHERE account_id=?',(account,)).fetchone()
+            state=db.execute('SELECT sync_enabled,last_error FROM automation_accounts WHERE account_id=?',(account,)).fetchone()
             used=db.execute("SELECT COUNT(*) FROM automation_requests WHERE created_at>=date('now')").fetchone()[0]
-            return bool(state and state[0] and used<self.DAILY_READ_LIMIT)
+            return bool(state and state[0] and state['last_error']!='gmail_reconnect_required' and used<self.DAILY_READ_LIMIT)
+
+    def authorization_required(self,account,revision):
+        with self.connect() as db:
+            db.execute("UPDATE automation_accounts SET last_error='gmail_reconnect_required',wait_reason='Reconnect Gmail to receive new mail' WHERE account_id=?",(account,))
+            db.execute("INSERT INTO automation_events(account_id,stage,status,reason) VALUES(?,'gmail_auth','reconnect_required',?)",(account,json.dumps({'token_revision':revision})))
+
+    def authorization_blocked(self,account,revision):
+        with self.connect() as db:
+            state=db.execute('SELECT last_error FROM automation_accounts WHERE account_id=?',(account,)).fetchone()
+            if not state or state[0]!='gmail_reconnect_required':return False
+            event=db.execute("SELECT reason FROM automation_events WHERE account_id=? AND stage='gmail_auth' AND status='reconnect_required' ORDER BY id DESC LIMIT 1",(account,)).fetchone()
+            if event and json.loads(event[0]).get('token_revision')==revision:return True
+            # Only a changed saved credential permits another authorization try.
+            db.execute("UPDATE automation_accounts SET last_error=NULL,wait_reason=NULL WHERE account_id=? AND last_error='gmail_reconnect_required'",(account,))
+            return False
 
     def reserve_read(self,run,account,kind,item=None):
         with self.connect() as db:
@@ -218,7 +248,8 @@ class ContinuousStore:
             counts=[dict(r) for r in db.execute('SELECT stage,status,COUNT(*) count FROM mail_work WHERE account_id=? GROUP BY stage,status',(account,))]
             total=db.execute('SELECT COUNT(*) FROM messages WHERE account_id=?',(account,)).fetchone()[0]
             bodies=db.execute("SELECT COUNT(*) FROM message_content_state WHERE account_id=? AND status='complete'",(account,)).fetchone()[0]
-            organized=db.execute("SELECT COUNT(*) FROM message_category_assignments a LEFT JOIN message_content_state c USING(account_id,message_id) LEFT JOIN semantic_frames f USING(account_id,message_id) WHERE a.account_id=? AND "+ORGANIZED_SQL,(account,)).fetchone()[0]
+            from email_agent.infrastructure.database.tag_store import enabled as tag_enabled,tag_progress
+            organized=(tag_progress(db,account)['organized'] if tag_enabled(db,account) else db.execute("SELECT COUNT(*) FROM message_category_assignments a LEFT JOIN message_content_state c USING(account_id,message_id) LEFT JOIN semantic_frames f USING(account_id,message_id) WHERE a.account_id=? AND "+organization_predicate(db),(account,)).fetchone()[0])
             revision=str(db.execute('SELECT COALESCE(MAX(id),0) FROM classification_audit WHERE account_id=?',(account,)).fetchone()[0])+':'+str(db.execute('SELECT COALESCE(MAX(id),0) FROM semantic_frame_history WHERE account_id=?',(account,)).fetchone()[0])
             revision+=':'+str(db.execute('SELECT COALESCE(MAX(a.id),0) FROM semantic_taxonomy_audit a JOIN semantic_taxonomy_proposals p ON p.id=a.proposal_id WHERE p.account_id=?',(account,)).fetchone()[0])
             history=db.execute('SELECT completed,pages_completed FROM history_progress WHERE account_id=?',(account,)).fetchone()

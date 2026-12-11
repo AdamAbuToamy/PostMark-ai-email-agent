@@ -40,13 +40,15 @@ class QueuePagingTests(unittest.TestCase):
   with tempfile.TemporaryDirectory() as directory:
    path=Path(directory)/'db';s=SQLiteHybridStore(path);s.initialize()
    with s.connect() as db:
-    db.executescript('CREATE TABLE messages(account_id TEXT,message_id TEXT); CREATE TABLE message_category_assignments(account_id TEXT,message_id TEXT,category_id TEXT,source TEXT); CREATE TABLE message_content_state(account_id TEXT,message_id TEXT,status TEXT);')
+    db.executescript('CREATE TABLE messages(account_id TEXT,message_id TEXT,label_ids TEXT); CREATE TABLE message_category_assignments(account_id TEXT,message_id TEXT,category_id TEXT,source TEXT); CREATE TABLE message_content_state(account_id TEXT,message_id TEXT,status TEXT);')
     for i in range(102):
-     id=f'm{i:03}';db.execute('INSERT INTO messages VALUES(?,?)',('personal',id));db.execute("INSERT INTO message_category_assignments VALUES(?,?,'other','automatic')",('personal',id));db.execute("INSERT INTO message_content_state VALUES(?,?,'complete')",('personal',id));db.execute("INSERT INTO hybrid_tasks(account_id,message_id,content_key,status,reason) VALUES(?,?,'key','ready_local','Queued for evaluated local AI')",('personal',id))
+     id=f'm{i:03}';db.execute('INSERT INTO messages VALUES(?,?,?)',('personal',id,json.dumps([])));db.execute("INSERT INTO message_category_assignments VALUES(?,?,'other','automatic')",('personal',id));db.execute("INSERT INTO message_content_state VALUES(?,?,'complete')",('personal',id));db.execute("INSERT INTO hybrid_tasks(account_id,message_id,content_key,status,reason) VALUES(?,?,'key','ready_local','Queued for evaluated local AI')",('personal',id))
    first=s.select('personal',100,provider='mistral');self.assertEqual(len(first),100)
    self.assertEqual(s.select('personal',100,provider='ollama'),first)
    restarted=SQLiteHybridStore(path);self.assertEqual(restarted.select('personal',100,provider='mistral'),['m100','m101'])
-   self.assertEqual(restarted.select('personal',100,provider='mistral'),[]);self.assertEqual(restarted.select('personal',100,provider='mistral'),first)
+   # A full cursor wraps immediately: no artificial empty dispatch cycle.
+   self.assertEqual(restarted.select('personal',100,provider='mistral'),first)
+   self.assertEqual(restarted.select('personal',100,provider='mistral'),['m100','m101'])
 
 class StatusIsolationTests(unittest.TestCase):
  route=control_fixture.LiveProgressRepairTests.route

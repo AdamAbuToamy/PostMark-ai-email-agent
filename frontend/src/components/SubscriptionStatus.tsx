@@ -1,3 +1,4 @@
+import {Inspector} from './Inspector'
 import { useState } from 'react'
 import type { Subscription } from '../api/subscriptions'
 import type { AccountId } from '../api/emails'
@@ -8,5 +9,5 @@ export function SubscriptionStatus({item}:{item:Subscription}) {
 }
 export function SubscriptionHistory({account,item}:{account:AccountId;item:Subscription}) {
  const [history,setHistory]=useState<unknown>(null)
- return <details className="v5-technical-details" onToggle={e=>{if(e.currentTarget.open&&history===null)void readLocal(`/api/subscriptions/${account}/${item.id}/history`).then(setHistory).catch(()=>setHistory('History unavailable'))}}><summary>Cancellation history</summary>{item.tracking?.completed_at&&<p>Confirmed {new Date(item.tracking.completed_at+'Z').toLocaleString()} · {item.tracking.method}</p>}<p>{item.tracking?.evidence}</p><pre>{history===null?'Loading…':JSON.stringify(history,null,2)}</pre></details>
+ return <Inspector className="v5-technical-details" onToggle={e=>{if(e.currentTarget.open&&history===null)void readLocal(`/api/subscriptions/${account}/${item.id}/history`).then(setHistory).catch(()=>setHistory('History unavailable'))}}><summary>Cancellation history</summary>{item.tracking?.completed_at&&<p>Confirmed {new Date(item.tracking.completed_at+'Z').toLocaleString()} · {item.tracking.method}</p>}<p>{item.tracking?.evidence}</p><pre>{history===null?'Loading…':JSON.stringify(history,null,2)}</pre></Inspector>
 }

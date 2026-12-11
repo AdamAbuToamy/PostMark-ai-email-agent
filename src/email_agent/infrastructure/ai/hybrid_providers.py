@@ -17,7 +17,7 @@ def cloudflare_endpoint(account):
     if not re.fullmatch(r'[0-9a-fA-F]{32}',account or ''):raise ValueError('Cloudflare account ID must contain32 hexadecimal characters')
     return 'https://api.cloudflare.com/client/v4/accounts/'+account.lower()+'/ai/v1'
 
-ORIGINS={'siliconflow':'https://api.siliconflow.cn/v1','nvidia':'https://integrate.api.nvidia.com/v1','sambanova':'https://api.sambanova.ai/v1','cloudflare':'https://api.cloudflare.com','zai':'https://api.z.ai/api/paas/v4','groq':'https://api.groq.com/openai/v1','openrouter':'https://openrouter.ai/api/v1','cerebras':'https://api.cerebras.ai/v1','mistral':'https://api.mistral.ai/v1','openai':'https://api.openai.com/v1'}
+ORIGINS={'bytez':'https://api.bytez.com/models/v2/openai/v1','siliconflow':'https://api.siliconflow.cn/v1','nvidia':'https://integrate.api.nvidia.com/v1','sambanova':'https://api.sambanova.ai/v1','cloudflare':'https://api.cloudflare.com','zai':'https://api.z.ai/api/paas/v4','groq':'https://api.groq.com/openai/v1','openrouter':'https://openrouter.ai/api/v1','cerebras':'https://api.cerebras.ai/v1','mistral':'https://api.mistral.ai/v1','openai':'https://api.openai.com/v1'}
 
 
 SILICONFLOW_ORIGINS={'international':'https://api.siliconflow.com/v1','china':'https://api.siliconflow.cn/v1'}
@@ -40,19 +40,88 @@ def local_endpoint(endpoint,token='',trusted=False):
 
 
 class JSONTransport:
-    def __init__(self,origin,key='',timeout=90):self.origin,self.key,self.timeout=origin,key,timeout;self.public_diagnostics=False
+    def __init__(self,origin,key='',timeout=90,authorization_prefix='Bearer '):
+        if authorization_prefix not in ('Bearer ','Key ',''):raise ValueError('Unsupported authorization scheme')
+        self.origin,self.key,self.timeout=origin,key,timeout;self.public_diagnostics=False;self.authorization_prefix=authorization_prefix
+
+    def _failure(self,error_payload,code,metadata_request=False,http_status=None):
+        state='authentication_failed' if code in (401,403) else 'provider_rate_limited' if code==429 else 'model_unavailable' if code==404 else 'provider_budget_exhausted' if code==402 else 'provider_unavailable' if code>=500 else 'provider_request_rejected'
+        failure=ModelFailure(state,'Provider request failed; content and credential details withheld',code,code if http_status is None else http_status)
+        if code==402:failure.detail='Provider billing budget exhausted; other authorized free providers continue. No payment was enabled.'
+        failure.safe_context={'quota_headers':self.last_capacity}
+        try:
+            error=error_payload.get('error') or error_payload
+            if self.origin.startswith('https://api.cloudflare.com/client/v4/accounts/') and isinstance(error_payload.get('errors'),list) and error_payload['errors'] and isinstance(error_payload['errors'][0],dict):error=error_payload['errors'][0]
+            if isinstance(error,str):error={'message':error}
+            if isinstance(error,dict):
+                failure.safe_context.update({k:str(error[k]) for k in ('type','code','param') if k in error and re.fullmatch(r'[a-zA-Z0-9_.\[\]-]{1,120}',str(error[k]))})
+                message=str(error.get('message') or error.get('detail') or '')
+                metadata=error.get('metadata')
+                if self.origin=='https://openrouter.ai/api/v1' and isinstance(metadata,dict):
+                    for field in ('error_type','provider_code'):
+                        if re.fullmatch(r'[a-zA-Z0-9_.-]{1,120}',str(metadata.get(field,''))):failure.safe_context[field]=str(metadata[field])
+                    # Raw upstream errors may echo submitted content;
+                    # inspect only approved synthetic diagnostics.
+                    if self.public_diagnostics and isinstance(metadata.get('raw'),str):
+                        raw_detail=metadata['raw'][:1200]
+                        try:
+                            upstream=json.loads(metadata['raw'][:8192])
+                            upstream=upstream.get('error',upstream) if isinstance(upstream,dict) else None
+                            detail=upstream.get('message') if isinstance(upstream,dict) else upstream
+                            if isinstance(detail,str):raw_detail=detail[:1200]
+                        except (ValueError,TypeError):pass
+                        message+='; '+raw_detail
+                # Static, allowlisted diagnosis: no provider text or
+                # private request content is exposed to the UI.
+                if metadata_request and self.origin=='https://api.bytez.com' and message=='Expected parameter(s): modelId':
+                    failure.safe_context['reason_class']='catalog_contract_mismatch'
+                if self.public_diagnostics and message:
+                    from email_agent.application.model_errors import safe_reason
+                    message=message.replace(self.key,'[credential removed]') if self.key else message
+                    message=re.sub(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", '[address removed]',message)
+                    failure.safe_context['synthetic_error']=re.sub(r'\b(?:org|proj|project)[_-][A-Za-z0-9_-]+\b','[account removed]',safe_reason(message.replace(self.key,'[credential removed]') if self.key else message))[:600]
+                for phrase,kind in (('no endpoints','no_compatible_endpoints'),('service tier capacity','service_tier_capacity'),('rate limit','rate_limit'),('model not found','model_not_found'),('not supported','unsupported_request_option'),('unsupported','unsupported_request_option'),('failed to compile json grammar','schema_compatibility'),('invalid structured output syntax','schema_compatibility'),('invalid schema','invalid_schema'),('json schema','schema_compatibility')):
+                    if phrase in message.casefold():failure.safe_context['reason_class']=kind;break
+                keywords=[k for k in ('uniqueItems','minItems','maxItems','max_tokens','max_completion_tokens','response_format','json_schema','strict','temperature','reasoning_effort') if k in message]
+                if keywords:failure.safe_context['rejected_fields']=keywords
+                if self.origin.startswith('https://api.cloudflare.com/client/v4/accounts/') and (code==410 or str(error.get('code'))=='5028'):
+                    failure.state='model_unavailable'
+                    failure.safe_context['reason_class']='model_retired'
+                    failure.detail='Cloudflare retired this model; other authorized models remain eligible.'
+                if code==403 and error.get('type')=='labs_not_enabled':
+                    failure.state='model_access_denied';failure.detail='This model requires provider Labs permission; other models can still be tested.'
+                # Groq reports token-rate quota exhaustion with HTTP 413 as
+                # well as 429. Retain the actual HTTP status and private-content
+                # filtering; classify only its explicit typed quota identifier.
+                if code==413 and self.origin==ORIGINS['groq'] and error.get('type')=='tokens' and error.get('code')=='rate_limit_exceeded':
+                    failure.state='provider_rate_limited'
+                if failure.state=='provider_rate_limited':
+                    if re.search(r'\b(?:TPM|RPM)\b|per minute',message,re.I):failure.safe_context['limit_window']='minute'
+                    elif re.search(r'\b(?:TPD|RPD)\b|per day',message,re.I):failure.safe_context['limit_window']='day'
+                    from email_agent.application.model_errors import retry_delay
+                    failure.body_retry_after=retry_delay(message)
+        except (ValueError,TypeError):pass
+        return failure
+
+    def reachable(self):
+        try:
+            with requests.Session() as session:
+                session.trust_env=False
+                with session.head(self.origin+'/models',timeout=(2,3),allow_redirects=False,stream=True) as response:
+                    return response.status_code in (200,204,301,302,307,308,400,401,403,404,405)
+        except requests.RequestException:return False
 
     def request(self,path,payload=None):
         self.last_capacity={}
         headers={'Accept':'application/json'}
-        if self.key:headers['Authorization']='Bearer '+self.key
+        if self.key:headers['Authorization']=self.authorization_prefix+self.key
         try:
             with requests.Session() as session:
                 session.trust_env=False
                 with session.request('GET' if payload is None else 'POST',self.origin+path,json=payload,headers=headers,timeout=(4,self.timeout),allow_redirects=False,stream=True) as response:
                     self.last_capacity={k.lower():str(v)[:120] for k,v in response.headers.items() if re.fullmatch(r'(?i)(?:x-)?ratelimit[-_](?:limit|remaining|reset)(?:[-_](?:requests|tokens|input-tokens|output-tokens|day|minute|hour))*|retry-after',k)}
                     if response.status_code!=200:
-                        code=response.status_code;state='authentication_failed' if code in (401,403) else 'provider_rate_limited' if code==429 else 'model_unavailable' if code==404 else 'provider_unavailable' if code>=500 else 'provider_request_rejected'
+                        code=response.status_code;state='authentication_failed' if code in (401,403) else 'provider_rate_limited' if code==429 else 'model_unavailable' if code==404 else 'provider_budget_exhausted' if code==402 else 'provider_unavailable' if code>=500 else 'provider_request_rejected'
                         failure=ModelFailure(state,'Provider request failed; content and credential details withheld',code,code)
                         failure.safe_context={'quota_headers':self.last_capacity}
                         # Retain only diagnostic identifiers, never free-text echoes
@@ -64,25 +133,8 @@ class JSONTransport:
                                 if size>=16384:break
                             raw=b''.join(chunks)[:16384]
                             error_payload=json.loads(raw)
-                            error=error_payload.get('error') or error_payload
-                            if isinstance(error,str):error={'message':error}
-                            if isinstance(error,dict):
-                                failure.safe_context.update({k:str(error[k]) for k in ('type','code','param') if k in error and re.fullmatch(r'[a-zA-Z0-9_.\[\]-]{1,120}',str(error[k]))})
-                                message=str(error.get('message') or error.get('detail') or '')
-                                if self.public_diagnostics and message:
-                                    from email_agent.application.model_errors import safe_reason
-                                    failure.safe_context['synthetic_error']=re.sub(r'\b(?:org|proj|project)[_-][A-Za-z0-9_-]+\b','[account removed]',safe_reason(message.replace(self.key,'[credential removed]') if self.key else message))[:600]
-                                for phrase,kind in (('no endpoints','no_compatible_endpoints'),('service tier capacity','service_tier_capacity'),('rate limit','rate_limit'),('model not found','model_not_found'),('not supported','unsupported_request_option'),('unsupported','unsupported_request_option'),('invalid structured output syntax','schema_compatibility'),('invalid schema','invalid_schema'),('json schema','schema_compatibility')):
-                                    if phrase in message.casefold():failure.safe_context['reason_class']=kind;break
-                                keywords=[k for k in ('uniqueItems','minItems','maxItems','max_tokens','max_completion_tokens','response_format','json_schema','strict','temperature','reasoning_effort') if k in message]
-                                if keywords:failure.safe_context['rejected_fields']=keywords
-                                if code==403 and error.get('type')=='labs_not_enabled':
-                                    failure.state='model_access_denied';failure.detail='This model requires provider Labs permission; other models can still be tested.'
-                                if code==429:
-                                    if re.search(r'\b(?:TPM|RPM)\b|per minute',message,re.I):failure.safe_context['limit_window']='minute'
-                                    elif re.search(r'\b(?:TPD|RPD)\b|per day',message,re.I):failure.safe_context['limit_window']='day'
-                                    from email_agent.application.model_errors import retry_delay
-                                    failure.body_retry_after=retry_delay(message)
+                            failure=self._failure(error_payload,code,payload is None)
+
                         except (ValueError,TypeError):pass
                         retry=response.headers.get('Retry-After','')
                         try:failure.retry_after=min(86400,max(1,float(retry)))
@@ -97,6 +149,15 @@ class JSONTransport:
                         chunks.append(chunk)
                     value=json.loads(b''.join(chunks))
                     if not isinstance(value,dict):raise ValueError()
+                    # OpenRouter may report an upstream failure inside HTTP200.
+                    # Preserve its code; this is not a generated invalid JSON reply.
+                    if self.origin=='https://openrouter.ai/api/v1' and value.get('error'):
+                        reported=value['error'].get('code') if isinstance(value['error'],dict) else None
+                        code=reported if type(reported) is int and 400<=reported<=599 else 502
+                        failure=self._failure(value,code,http_status=200)
+                        failure.safe_context['response_envelope']='http_200_error'
+                        failure.retry_after=getattr(failure,'body_retry_after',None)
+                        raise failure
                     return value
         except requests.RequestException as exc:
             failure=ModelFailure('network_unavailable','Inference connection failed; task retained');failure.safe_context={'transport_error':type(exc).__name__};raise failure from None
@@ -114,14 +175,15 @@ class LocalModelProvider:
         if not self.resource_check():raise ModelFailure('local_memory_pressure','Local admission paused for memory pressure; queued content retained')
         schema=organization_schema(data,schema)
         upper=len((system+json.dumps(data,ensure_ascii=False)+json.dumps(schema)).encode())+512
-        if upper+2048>min(model.context,self.context):raise ModelFailure('context_exceeded','Complete input does not fit the configured local context; not truncated')
-        memory=next((int(line.split()[1]) for line in Path('/proc/meminfo').read_text().splitlines() if line.startswith('MemAvailable:')),0)
+        if upper+model.output_limit>min(model.context,self.context):raise ModelFailure('context_exceeded','Complete input does not fit the configured local context; not truncated')
+        from email_agent.infrastructure.ai.resource_monitor import resources
+        memory=resources.snapshot()['linux_available_bytes']//1024
         if memory<1_500_000:raise ModelFailure('local_memory_pressure','Local inference paused to preserve server memory')
         start=time.monotonic();self.http.timeout=min(timeout,85)
         details=self.http.request('/api/show',{'model':model.model,'verbose':False})
         if details.get('remote_host') or details.get('remote_model') or not details.get('model_info'):raise ModelFailure('local_model_not_verified','Only verified installed weights may run as local AI')
         self.http.timeout=max(.1,timeout-(time.monotonic()-start))
-        payload=dict(model=model.model,messages=[dict(role='system',content=system),dict(role='user',content=json.dumps(data,ensure_ascii=False,separators=(',',':')))],format=schema,stream=False,think=False,keep_alive='2m',options=dict(temperature=0,num_ctx=min(model.context,self.context),num_predict=2048))
+        payload=dict(model=model.model,messages=[dict(role='system',content=system),dict(role='user',content=json.dumps(data,ensure_ascii=False,separators=(',',':')))],format=schema,stream=False,think=False,keep_alive='2m',options=dict(temperature=0,num_ctx=min(model.context,self.context),num_predict=model.output_limit,num_thread=2))
         value=self.http.request('/api/chat',payload)
         if value.get('done') is not True or value.get('done_reason') in ('length','limit') or value.get('model')!=model.model:raise ModelFailure('malformed_output','Local output is incomplete or model identity changed')
         text=(value.get('message') or {}).get('content')
@@ -159,6 +221,10 @@ class OpenAICompatibleProvider:
         self.http=JSONTransport(endpoint if provider in ('cloudflare','siliconflow') and endpoint else ORIGINS[provider],key)
     def discover(self):
         models=[]
+        if self.provider=='bytez':
+            from email_agent.infrastructure.ai.bytez_catalog import discover_bytez
+            models,self.discovery_info=discover_bytez(self.http.key,getattr(self,'metadata_reserve',None))
+            return models
         if self.provider=='cloudflare':
             catalog=JSONTransport(self.http.origin.removesuffix('/v1'),self.http.key,20)
             self.discovery_info={'verified_at':time.time(),'account_free_verified':False,'free_verification_reason':'Workers Free account plan not verified','catalog_complete':True}
@@ -194,16 +260,34 @@ class OpenAICompatibleProvider:
             try:
                 plans=metadata(account,'/subscriptions')
                 if plans.get('success') is True and isinstance(plans.get('result'),list):
+                    info=plans.get('result_info') or {}
+                    complete=isinstance(info,dict) and info.get('total_pages',1)==1 and isinstance(info.get('total_count',len(plans['result'])),int) and info.get('total_count',len(plans['result']))==len(plans['result'])
                     active=[p for p in plans['result'] if isinstance(p,dict) and p.get('state') in ('Provisioned','Paid')]
-                    free=[p for p in active if (p.get('rate_plan') or {}).get('id')=='workers_free' and p.get('price')==0]
-                    paid=[p for p in active if 'workers' in str((p.get('rate_plan') or {}).get('id','')).lower() and (p.get('rate_plan') or {}).get('id')!='workers_free']
-                    if free and not paid:self.discovery_info.update(account_free_verified=True,free_verification_reason='Provider reports an active zero-price Workers Free plan',free_verification_source='provider_subscriptions')
-                    else:self.discovery_info['free_verification_reason']='Account API did not report an active zero-price Workers Free plan; Free-only inference is blocked'
+                    plan_id=lambda p:str((p.get('rate_plan') or {}).get('id','')).lower()
+                    free=[p for p in active if plan_id(p)=='workers_free' and p.get('price')==0]
+                    paid=[p for p in active if 'workers' in plan_id(p) and plan_id(p)!='workers_free']
+                    # Workers Free is the documented default, not necessarily
+                    # a subscription row. Only a successful COMPLETE empty
+                    # account subscription list establishes the default here.
+                    # Permission errors, partial lists and unknown plans do not.
+                    if complete and not plans['result']:
+                        self.discovery_info.update(account_free_verified=True,free_verification_reason='Workers Free default: account API returned a complete empty subscription list; no paid subscription',free_verification_source='provider_subscriptions_default_free',free_verification_reference='https://developers.cloudflare.com/workers/platform/pricing/')
+                    elif complete and free and not paid:self.discovery_info.update(account_free_verified=True,free_verification_reason='Provider reports an active zero-price Workers Free plan',free_verification_source='provider_subscriptions')
+                    else:self.discovery_info['free_verification_reason']='Account subscription response is incomplete or does not establish Workers Free; Free-only inference is blocked'
                 else:self.discovery_info['free_verification_reason']='Account plan response was unsupported; Free-only eligibility remains unknown'
             except ModelFailure as exc:
                 self.discovery_info['free_verification_reason']=f'Account plan verification HTTP {exc.http_status or "unavailable"}; Billing Read permission may be required. Model discovery succeeded; Free-only inference is blocked'
             except ValueError as exc:self.discovery_info['free_verification_reason']=str(exc)
             return list({m['model']:m for m in models}.values())
+        if self.provider=='openrouter':
+            reserve=getattr(self,'metadata_reserve',None)
+            if reserve is not None and not reserve():raise ValueError('Approved metadata request scope exhausted')
+            account=self.http.request('/key').get('data')
+            if not isinstance(account,dict) or type(account.get('is_free_tier'))is not bool:raise ValueError('OpenRouter did not return a valid authenticated key response')
+            quota=account.get('free_model_daily_requests')
+            quota={k:quota[k] for k in ('used','limit','remaining') if type(quota.get(k)) is int and quota[k]>=0} if isinstance(quota,dict) else None
+            self.discovery_info=dict(authentication_verified=True,account_free_verified=account['is_free_tier'],verified_at=time.time(),pricing_source='provider_models_api',account_capacity={**{k:account.get(k) for k in ('is_free_tier','limit_remaining','usage_daily')},'free_model_daily_requests':quota},note='Daily free-request counts are provider-reported snapshots when present; key spend is dollars. Catalog access is not inference or quality proof')
+            if reserve is not None and not reserve():raise ValueError('Approved metadata request scope exhausted')
         if self.provider=='siliconflow':self.http.timeout=min(self.http.timeout,20)
         listing=self.http.request('/models?type=text&sub_type=chat' if self.provider=='siliconflow' else '/models')
         entries=listing.get('data',[])
@@ -259,6 +343,10 @@ class OpenAICompatibleProvider:
                 if name not in present:models.append(dict(provider='zai',model=name,context=context,generation=True,structured=False,free=True,output_mode='json_object',catalog_source='https://docs.z.ai/guides/overview/pricing'))
         return list({m['model']:m for m in models}.values())
     def analyze(self,model,system,data,schema,timeout=85):
+        if self.provider=='bytez' and not model.free:raise ModelFailure('free_eligibility_unverified','Bytez free-credit balance and billing settings are unverified; no inference sent')
+        if self.provider=='bytez':
+            self.http.authorization_prefix=''
+            if model.model.split('/')[0].lower() in ('openai','anthropic','google','mistral','cohere') or not model.fingerprint.startswith('bytez:sm-free:'):raise ModelFailure('free_eligibility_unverified','Only verified small open-model credit routes may be used')
         if self.provider=='nvidia' and data.get('organization_scope',{}).get('synthetic') is not True:raise ValueError('NVIDIA developer endpoints are restricted to synthetic evaluation; production mail is forbidden')
         if self.provider=='siliconflow':
             from email_agent.infrastructure.ai.free_catalog import siliconflow_free
@@ -266,8 +354,13 @@ class OpenAICompatibleProvider:
         self.http.timeout=min(timeout,85)
         self.http.public_diagnostics=data.get('organization_scope',{}).get('synthetic') is True
         schema=organization_schema(data,schema)
-        start=time.monotonic();payload=dict(model=model.model,messages=[dict(role='system',content=system),dict(role='user',content=json.dumps(data,ensure_ascii=False,separators=(',',':')))],temperature=0,max_tokens=2048,stream=False,response_format=dict(type='json_schema',json_schema=dict(name='postmark_organization',strict=True,schema=schema)))
+        start=time.monotonic();payload=dict(model=model.model,messages=[dict(role='system',content=system),dict(role='user',content=json.dumps(data,ensure_ascii=False,separators=(',',':')))],temperature=0,max_tokens=model.output_limit,stream=False,response_format=dict(type='json_schema',json_schema=dict(name='postmark_organization',strict=True,schema=schema)))
         if model.output_mode=='json_schema':payload['response_format']['json_schema']['schema']=compatible_schema(schema)
+        if self.provider=='bytez':
+            payload.pop('response_format')
+            payload['messages'][0]['content']+=' Return JSON matching this schema: '+json.dumps(schema,separators=(',',':'))
+            payload['max_completion_tokens']=payload.pop('max_tokens')
+            payload['autoScale']=False
         if self.provider=='cloudflare':payload['response_format']={'type':'json_schema','json_schema':schema}
         if model.output_mode=='json_object':
             payload['response_format']={'type':'json_object'}
@@ -284,15 +377,15 @@ class OpenAICompatibleProvider:
         if self.provider=='groq' and model.model=='qwen/qwen3.8-27b':
             payload.update(reasoning_effort='none',reasoning_format='hidden')
         if self.provider=='groq' and model.model in ('openai/gpt-oss-120b','openai/gpt-oss-20b'):payload['reasoning_effort']='low'
-        if self.provider in ('openai','groq'):
+        if self.provider in ('openai','groq','openrouter'):
             # Keep vendor subset compatibility; full validation remains local.
             def subset(node):
-                omitted={'uniqueItems'} if self.provider=='openai' else {'uniqueItems','minItems','maxItems','minLength','maxLength','pattern'}
+                omitted={'uniqueItems','minItems','maxItems','minLength','maxLength','pattern'} if self.provider=='groq' else {'uniqueItems','minLength','maxLength'} if self.provider=='openrouter' else {'uniqueItems'}
                 if isinstance(node,dict):return {k:subset(v) for k,v in node.items() if k not in omitted}
                 if isinstance(node,list):return [subset(v) for v in node]
                 return node
             if model.output_mode=='json_schema':payload['response_format']['json_schema']['schema']=subset(payload['response_format']['json_schema']['schema'])
-            payload['max_completion_tokens']=payload.pop('max_tokens')
+            if self.provider!='openrouter':payload['max_completion_tokens']=payload.pop('max_tokens')
             if self.provider=='openai':payload.pop('temperature');payload['store']=False
         if self.provider=='openrouter' and model.reasoning:payload['reasoning']={'effort':'low','exclude':True}
         if self.provider=='openrouter':payload['provider']={'require_parameters':True,'allow_fallbacks':False,'max_price':{'prompt':0,'completion':0}}
@@ -300,6 +393,12 @@ class OpenAICompatibleProvider:
         if not isinstance(choices,list) or not choices or not isinstance(choices[0],dict) or choices[0].get('finish_reason')!='stop':
             failure=ModelFailure('malformed_output','Incomplete structured provider response')
             if isinstance(choices,list) and choices and isinstance(choices[0],dict) and choices[0].get('finish_reason') in ('length','model_length','tool_calls','error'):failure.safe_context={'finish_reason':choices[0]['finish_reason']}
+            reported=value.get('usage')
+            if isinstance(reported,dict):
+                usage={key:reported[source] for key,source in [('prompt_tokens','prompt_tokens'),('output_tokens','completion_tokens'),('total_tokens','total_tokens')] if type(reported.get(source)) is int and reported[source]>=0}
+                details=reported.get('completion_tokens_details')
+                if isinstance(details,dict) and type(details.get('reasoning_tokens')) is int and details['reasoning_tokens']>=0:usage['reasoning_tokens']=details['reasoning_tokens']
+                failure.safe_context={**getattr(failure,'safe_context',{}),'reported_usage':usage}
             raise failure
         actual=value.get('model')
         alias=self.provider=='openrouter' and model.free and model.model.endswith(':free') and actual==model.model[:-5]
@@ -330,5 +429,5 @@ class GeminiProvider:
     def analyze(self,model,system,data,schema,timeout=85):
         from email_agent.infrastructure.ai.gemini_model import GeminiTextModel
         start=time.monotonic();adapter=GeminiTextModel(self.key,model.model,timeout_ms=max(100,min(30000,int(timeout*1000))))
-        text=adapter.generate_organization(system,data,schema,max_output_tokens=2048)
+        text=adapter.generate_organization(system,data,schema,max_output_tokens=model.output_limit)
         return InferenceResult(text,'gemini',model.model,adapter.last_usage,time.monotonic()-start)

@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import json
+import math
 import os
 import selectors
 import shutil
@@ -18,6 +19,26 @@ import re
 from email_agent.infrastructure.http.safe_unsubscribe import public_destination, PinnedHTTPSConnection
 
 
+class _WindowsPipeSelector:
+    """Peek at an owned pipe: Winsock selectors cannot wait on Windows pipes."""
+    def register(self,stream,*_):self.stream=stream
+    def close(self):pass
+    def select(self,timeout):
+        import ctypes,msvcrt
+        from ctypes import wintypes
+        peek=ctypes.WinDLL('kernel32',use_last_error=True).PeekNamedPipe
+        peek.argtypes=[wintypes.HANDLE,ctypes.c_void_p,wintypes.DWORD,ctypes.c_void_p,ctypes.POINTER(wintypes.DWORD),ctypes.c_void_p]
+        peek.restype=wintypes.BOOL;deadline=time.monotonic()+timeout
+        while True:
+            available=wintypes.DWORD()
+            if not peek(msvcrt.get_osfhandle(self.stream.fileno()),None,0,None,ctypes.byref(available),None):
+                if ctypes.get_last_error() in (109,232):return [(None,None)]
+                raise ctypes.WinError(ctypes.get_last_error())
+            if available.value:return [(None,None)]
+            if time.monotonic()>=deadline:return []
+            time.sleep(min(.02,max(0,deadline-time.monotonic())))
+
+
 class UnsafeDestination(ValueError):
     pass
 
@@ -32,13 +53,37 @@ def scope_url(url,allow_all=False):
     return parsed
 
 
+def _unique_form_fields(pairs):
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise UnsafeDestination("Duplicate JSON form fields are not supported")
+        fields[key] = value
+    return fields
+
+
+def _reject_form_constant(value):
+    raise UnsafeDestination("Non-finite JSON form numbers are not supported")
+
+
 def form_scope(path,headers,body,allow_all=False,recipient_email=None):
     if not re.search(r'unsubscribe|opt[-_]?out|newsletter|subscription|email[-_/]?preferences|preferences|/(?:confirm|cancel|leave|remove|submit|continue|next|u)/?$',path,re.I):raise ValueError("Unrecognized final cancellation endpoint")
     kind=next((v for k,v in headers.items() if k.lower()=='content-type'),'').split(';')[0]
     if kind=='application/x-www-form-urlencoded':fields=parse_qs(body.decode('utf-8'),keep_blank_values=True)
     elif kind=='application/json':
-        raw=json.loads(body)
-        if not isinstance(raw,dict):raise ValueError("Unsupported website payload")
+        try:
+            raw=json.loads(body,object_pairs_hook=_unique_form_fields,
+                           parse_constant=_reject_form_constant)
+        except (ValueError,UnicodeError,RecursionError) as exc:
+            raise UnsafeDestination("Invalid or ambiguous JSON website payload") from exc
+        # Nested structures could hide a recipient or a wider cancellation
+        # scope from the scalar checks while still reaching the remote parser.
+        if not isinstance(raw,dict) or any(
+            type(value) not in (str,bool,int,float)
+            or type(value) is float and not math.isfinite(value)
+            for value in raw.values()
+        ):
+            raise UnsafeDestination("Only flat finite JSON form fields are supported")
         fields={k:[v] for k,v in raw.items()}
     elif not body:fields={}
     else:raise ValueError("Unsupported website form encoding")
@@ -98,6 +143,7 @@ class _Session:
     result: dict=field(default_factory=dict)
     lock: object=field(default_factory=Lock)
     timer: object=None
+    job: object=None
     closed: bool=False
     expires: float=field(default_factory=lambda:time.monotonic()+300)
 
@@ -118,13 +164,18 @@ class PlaywrightUnsubscribeBrowser:
             if session.closed:return
             session.closed=True;self._sessions.pop(session.id,None)
         if session.timer:session.timer.cancel()
-        try:os.killpg(session.process.pid,signal.SIGTERM)
+        try:
+            if os.name=='nt':session.process.terminate()
+            else:os.killpg(session.process.pid,signal.SIGTERM)
         except ProcessLookupError:pass
         try:session.process.wait(timeout=2)
         except subprocess.TimeoutExpired:
-            try:os.killpg(session.process.pid,signal.SIGKILL)
+            try:
+                if os.name=='nt':session.process.kill()
+                else:os.killpg(session.process.pid,signal.SIGKILL)
             except ProcessLookupError:pass
             session.process.wait()
+        if session.job:session.job.Close()
         session.selector.close()
         for stream in (session.process.stdin,session.process.stdout):
             try:stream.close()
@@ -146,11 +197,14 @@ class PlaywrightUnsubscribeBrowser:
         if not self.node:return {'state':'failed','reason':'browser_runtime_unavailable'}
         if not self._slots.acquire(False):return {'state':'needs_action','reason':'isolated_browser_busy'}
         try:
-            env={key:os.environ[key] for key in ('PATH','HOME','TMPDIR','LANG','PLAYWRIGHT_BROWSERS_PATH') if key in os.environ}
-            env['PATH']=str(__import__('pathlib').Path(self.node).parent)+':/usr/bin:/bin'
-            process=subprocess.Popen([str(self.node),str(self.root/'browser/worker.mjs')],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=env,start_new_session=True)
-            selector=selectors.DefaultSelector();selector.register(process.stdout,selectors.EVENT_READ)
+            env={key:os.environ[key] for key in ('PATH','HOME','TMPDIR','LANG','PLAYWRIGHT_BROWSERS_PATH','SystemRoot','WINDIR','TEMP','TMP','USERPROFILE','LOCALAPPDATA') if key in os.environ}
+            env['PATH']=str(__import__('pathlib').Path(self.node).parent)+os.pathsep+env.get('PATH','')
+            process=subprocess.Popen([str(self.node),str(self.root/'browser/worker.mjs')],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=env,start_new_session=os.name!='nt',creationflags=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0)
+            selector=_WindowsPipeSelector() if os.name=='nt' else selectors.DefaultSelector();selector.register(process.stdout,selectors.EVENT_READ)
             session=_Session(process,selector,dict(scope))
+            if os.name=='nt':
+                from email_agent.infrastructure.process_resources import windows_job
+                session.job=windows_job(process.pid)
         except Exception:self._slots.release();raise
         with self._lock:self._sessions[session.id]=session
         session.timer=Timer(300,lambda:self._close(session));session.timer.daemon=True;session.timer.start()

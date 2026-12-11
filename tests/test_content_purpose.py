@@ -29,7 +29,7 @@ class PurposeTests(unittest.TestCase):
             ('Your lecture schedule has changed.','university'),
             ('Thank you for applying for the Developer position. Application received.','job_applications'),
         ]
-        for sender in ['shop@store.example','office@college.ac.il','postmark-synthetic-2@github.com','person@example.net']:
+        for sender in ['shop@store.example','office@college.ac.il','notifications@github.com','person@example.net']:
             for body,expected in cases:
                 with self.subTest(sender=sender,body=body):
                     message=EmailMessage('id','personal',sender,'Message for you')

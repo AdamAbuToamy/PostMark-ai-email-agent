@@ -14,7 +14,8 @@ from email_agent.infrastructure.gmail.auth import GmailAuthenticator
 from email_agent.infrastructure.gmail.client import GmailClient
 from email_agent.infrastructure.gmail.reader import GmailEmailReader
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+from email_agent.infrastructure.runtime_paths import project_root
+PROJECT_ROOT = project_root()
 DATABASE_PATH = PROJECT_ROOT / "data" / "email_agent.db"
 
 ACCOUNTS = {
@@ -29,7 +30,7 @@ ACCOUNTS = {
 }
 
 
-def build_reader(account_id: str) -> GmailEmailReader:
+def build_reader(account_id: str, *, allow_interactive: bool = False) -> GmailEmailReader:
     if account_id not in ACCOUNTS:
         raise ValueError(f"Unknown account: {account_id}")
 
@@ -38,7 +39,7 @@ def build_reader(account_id: str) -> GmailEmailReader:
         token_path=ACCOUNTS[account_id]["token_path"],
     )
 
-    credentials = authenticator.authenticate()
+    credentials = authenticator.authenticate(allow_interactive=allow_interactive)
     client = GmailClient(credentials)
     return GmailEmailReader(client)
 
@@ -80,7 +81,7 @@ def main() -> None:
 
     _, message_repository = initialize_database()
 
-    reader = build_reader(args.account)
+    reader = build_reader(args.account,allow_interactive=True)
 
     from email_agent.intelligence import build_classifier
     sync_use_case = SyncRecentEmails(

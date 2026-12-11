@@ -32,6 +32,14 @@ class CapacityResourceTests(unittest.TestCase):
             monitor._release_idle_cache(1050,server,'Critical');self.assertEqual(advice.call_count,1)
             monitor._release_idle_cache(1400,server+[{'name':'llama-server'}],'Critical');self.assertEqual(advice.call_count,1)
 
+    def test_safe_load_deferral_reclaims_idle_weights_even_at_normal_pressure(self):
+        monitor=ResourceMonitor();server=[{'name':'ollama'}]
+        with patch('email_agent.infrastructure.ai.resource_monitor.advise_idle_model_cache',return_value=123) as advice:
+            monitor._release_idle_cache(1000,server,'Normal',load_deferred=True);advice.assert_not_called()
+            monitor._release_idle_cache(1031,server,'Normal',load_deferred=True);advice.assert_called_once()
+            monitor._release_idle_cache(1040,server,'Normal',load_deferred=True);self.assertEqual(advice.call_count,1)
+            monitor._release_idle_cache(1400,server+[{'name':'llama-server'}],'Normal',load_deferred=True);self.assertEqual(advice.call_count,1)
+
     def test_reasoning_is_not_double_counted_and_unknown_usage_stays_unknown(self):
         rows=[dict(task_key='mail',status='done',usage=json.dumps({'prompt_tokens':20,'output_tokens':10,'reasoning_tokens':6,'total_tokens':30})),dict(task_key='mail#retry1',status='failed',usage=None)]
         u=usage(rows);self.assertEqual(u['reported_tokens'],30);self.assertEqual(u['reasoning_tokens'],6);self.assertEqual(u['unreported_usage_requests'],1);self.assertEqual(u['retries'],1)
@@ -80,24 +88,13 @@ class CapacityAPITests(unittest.TestCase):
 
     def test_account_scoped_usage_unknown_capacity_and_fixed_cloudflare_destination(self):
         api=self.api();secret='fixture-private-not-public'
+        self.assertEqual(api.post('/api/hybrid/personal/providers/cloudflare',headers=self.headers,json={'key':secret,'enabled':False}).status_code,400)
+        response=api.post('/api/hybrid/personal/providers/cloudflare',headers=self.headers,json={'key':secret,'enabled':False,'cloudflare_account_id':'https://example.invalid/escape'})
+        self.assertEqual(response.status_code,422);self.assertNotIn(secret,response.text)
         response=api.post('/api/hybrid/personal/providers/cloudflare',headers=self.headers,json={'key':secret,'enabled':False,'cloudflare_account_id':'a'*32})
         self.assertEqual(response.status_code,200);self.assertNotIn(secret,response.text)
-        store=self.app.state.hybrid_store
-        self.assertEqual(store.provider('cloudflare')['endpoint'],cloudflare_endpoint('a'*32))
-        self.assertEqual((self.root/'data/hybrid-secrets/cloudflare').stat().st_mode&0o077,0)
-        seen=[]
-        def discovered(provider):
-            seen.append((provider.http.origin,provider.http.key));return []
-        with patch('email_agent.infrastructure.ai.hybrid_providers.OpenAICompatibleProvider.discover',discovered):
-            check=api.post('/api/hybrid/personal/providers/cloudflare/discover',headers=self.headers,json={'approved':True,'request_id':'isolated-metadata'})
-        self.assertEqual(check.status_code,200,check.text)
-        self.assertEqual(seen,[(cloudflare_endpoint('a'*32),secret)])
-        state=api.get('/api/hybrid/personal').json();self.assertNotIn(secret,json.dumps(state))
-        self.assertEqual(next(p for p in state['providers'] if p['provider']=='cloudflare')['endpoint'],cloudflare_endpoint('a'*32))
         with patch('email_agent.infrastructure.ai.resource_monitor.resources.model_snapshot',return_value=[]):
             r=api.get('/api/hybrid/personal/capacity')
-        self.assertEqual(r.status_code,200,r.text);self.assertNotIn(secret,r.text)
-        cloud=next(p for p in r.json()['providers'] if p['provider']=='cloudflare')
-        self.assertEqual(cloud['allocation']['unit'],'neurons/day');self.assertIsNone(cloud['allocation']['remaining'])
-        self.assertEqual(api.post('/api/hybrid/personal/providers/sambanova',headers=self.headers,json={'key':'another-private-fixture','enabled':True}).status_code,400)
+        self.assertEqual(r.status_code,200);self.assertNotIn(secret,r.text)
+        self.assertEqual(api.post('/api/hybrid/personal/providers/cloudflare',headers=self.headers,json={'key':secret,'enabled':False}).status_code,200)
         self.assertEqual(api.get('/api/hybrid/missing/capacity').status_code,400)

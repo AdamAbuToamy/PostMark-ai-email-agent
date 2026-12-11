@@ -1,0 +1,41 @@
+name: email-agent
+services:
+  agent:
+    build: .
+    image: email-agent:local
+    platform: linux/amd64
+    restart: unless-stopped
+    init: true
+    user: "${PUID:-1000}:${PGID:-1000}"
+    ports:
+      - "127.0.0.1:${EMAIL_AGENT_PORT:-8000}:8000"
+    env_file: .env
+    environment:
+      EMAIL_AGENT_DEPLOYMENT: server
+      EMAIL_AGENT_PROJECT_ROOT: /app
+      EMAIL_AGENT_ADMIN_PASSWORD_FILE: /run/secrets/admin_password
+    secrets:
+      - admin_password
+    volumes:
+      - ./storage/data:/app/data
+      - ./storage/tokens:/app/tokens
+      - ./storage/runtime:/app/.runtime
+      - ./storage/config/credentials.json:/app/credentials.json:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+      - /run:size=8m,mode=755
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 4g
+    cpus: 2
+    pids_limit: 256
+    stop_grace_period: 600s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+secrets:
+  admin_password:
+    file: ./storage/config/admin-password

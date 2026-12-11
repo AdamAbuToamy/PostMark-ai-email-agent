@@ -23,10 +23,10 @@ class UnderstandingTests(unittest.TestCase):
 
     def test_realistic_message_level_cases_and_cleanup_protections(self):
         cases = [
-            ('GitHub Actions workflow failed','postmark-synthetic-2@github.com','other','classified',False),
-            ('Successful CI workflow','postmark-synthetic-2@github.com','other','classified',False),
-            ('GitHub security alert','postmark-synthetic-2@github.com','security','classified',False),
-            ('New pull request (#42)','postmark-synthetic-2@github.com','other','classified',False),
+            ('GitHub Actions workflow failed','notifications@github.com','other','classified',False),
+            ('Successful CI workflow','notifications@github.com','other','classified',False),
+            ('GitHub security alert','notifications@github.com','security','classified',False),
+            ('New pull request (#42)','notifications@github.com','other','classified',False),
             ('AliExpress discount sale','news@aliexpress.com','promotions','classified',True),
             ('AliExpress order confirmation','news@aliexpress.com','orders','classified',False),
             ('Payment receipt - discount sale','billing@store.com','bills','classified',False),
@@ -79,7 +79,7 @@ class GroupTests(unittest.TestCase):
             self.add(str(i),subject)
 
     def add(self,id,subject,account='personal'):
-        msg=EmailMessage(id,account,'postmark-synthetic-2@github.com',subject,1,('INBOX','CATEGORY_PROMOTIONS'))
+        msg=EmailMessage(id,account,'notifications@github.com',subject,1,('INBOX','CATEGORY_PROMOTIONS'))
         self.messages.save(msg);self.classifier.classify(msg)
         return msg
 

@@ -49,7 +49,7 @@ class SemanticEvaluation:
             row=dict(account_id='evaluation',message_id=case['id'],subject=case['subject'],sender='unrelated@evaluation.invalid',body=case['body'],headers={},labels=[],internal_date_ms=0,content_complete=True,decision={})
             summary=public_summary(row,'m0','full');language=message_language(case['body']);correct=False;schema_ok=False;raw_status=None;predicted=None;document=None;payment=None;issue_codes=[]
             try:
-                response=self.provider.analyze(self.capability,SYSTEM,dict(messages=[summary],catalog=catalog),SCHEMA)
+                response=self.provider.analyze(self.capability,SYSTEM,dict(messages=[summary],catalog=catalog,organization_scope={'synthetic':True}),SCHEMA)
                 value=json.loads(response.text);raw=value['frames'][0]
                 predicted=raw.get('category_id')
                 # Score raw model predictions BEFORE deterministic semantic

@@ -110,6 +110,10 @@ class SQLiteMessageCategoryRepository:
     def has_complete_body(self,account,message_id):
         with closing(sqlite3.connect(self._db_path)) as db:return bool(db.execute("SELECT 1 FROM message_content_state WHERE account_id=? AND message_id=? AND status='complete'",(account,message_id)).fetchone())
 
+    def active_review_id(self,account):
+        from email_agent.infrastructure.database.category_visibility import active_rebuild
+        with closing(sqlite3.connect(self._db_path)) as db:return active_rebuild(db,account)
+
     def current_semantic_evidence(self,message):
         with closing(sqlite3.connect(self._db_path)) as db:
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='semantic_frames'").fetchone():return None
@@ -220,6 +224,10 @@ class SQLiteMessageCategoryRepository:
                     assignment.source,
                 ))
 
+                if cursor.rowcount == 1:
+                    fields=('account_id','message_id','category_id','source','status','reason','rule_version')
+                    row=db.execute('SELECT '+','.join(fields)+' FROM message_category_assignments WHERE account_id=? AND message_id=?',(assignment.account_id,assignment.message_id)).fetchone()
+                    db.execute('INSERT INTO classification_audit(account_id,message_id,before_json,after_json) VALUES(?,?,NULL,?)',(assignment.account_id,assignment.message_id,json.dumps(dict(zip(fields,row)))))
                 return cursor.rowcount == 1
 
     def list_for_account(self, account_id: str) -> dict[str, str]:
@@ -239,12 +247,49 @@ class SQLiteMessageCategoryRepository:
             return self._put_in_transaction(db, assignment)
 
     @staticmethod
-    def _put_in_transaction(db, assignment):
+    def _put_in_transaction(db, assignment, *, approved_proposal=None, reset_review=None, reversal_proposal=None):
         values = asdict(assignment)
         old = db.execute("SELECT * FROM message_category_assignments WHERE account_id=? AND message_id=?", (assignment.account_id, assignment.message_id)).fetchone()
         before = dict(old) if old else None
-        if before and ((before["source"] == "manual" and assignment.source != "manual") or before == values):
+        reset_allowed=False
+        if reset_review is not None:
+            from email_agent.infrastructure.database.category_visibility import active_rebuild
+            reset_allowed=(active_rebuild(db,assignment.account_id)==reset_review
+                and assignment.category_id=='other' and assignment.source=='automatic'
+                and assignment.rule_version=='rebuild:'+reset_review)
+            if not reset_allowed:raise ValueError('Manual reset requires the exact active review and unresolved queue')
+        if before and ((before["source"] == "manual" and assignment.source != "manual" and not reset_allowed) or before == values):
             return False
+        from email_agent.infrastructure.database.category_visibility import active_rebuild
+        review=active_rebuild(db,assignment.account_id)
+        from email_agent.infrastructure.database.tag_store import enabled as tag_enabled,current_evidence,verify_plan
+        tag_mode=tag_enabled(db,assignment.account_id)
+        from email_agent.infrastructure.database.tag_store import verified_reversal
+        reversing=verified_reversal(db,assignment,reversal_proposal)
+        if reversal_proposal and not reversing:raise ValueError('Reversal no longer matches the exact applied assignment')
+        if tag_mode and not reversing and assignment.source!='manual' and assignment.category_id=='other' and before and str(before['rule_version']).startswith('tag-analysis-'):
+            journal=db.execute('SELECT assignment FROM organization_rebuild_before WHERE reset_id=? AND account_id=? AND message_id=?',(review,assignment.account_id,assignment.message_id)).fetchone() if review else None
+            authorized_reset=bool(review and assignment.rule_version=='rebuild:'+review and journal and json.loads(journal[0])==before)
+            if not authorized_reset:return False  # An ordinary local rule cannot erase a saved AI decision.
+        if tag_mode and not reversing and assignment.source!='manual' and assignment.category_id!='other':
+            proof=current_evidence(db,assignment.account_id,assignment.message_id)
+            proposal=db.execute("SELECT payload FROM semantic_taxonomy_proposals WHERE account_id=? AND id=? AND status='approved'",(assignment.account_id,approved_proposal)).fetchone() if approved_proposal else None
+            plan=json.loads(proposal[0]) if proposal else {}
+            if not proof or plan.get('source')!='tag_pipeline':return False
+            target=verify_plan(db,assignment.account_id,plan)
+            if target!=assignment.category_id or not any(a['message_id']==assignment.message_id and a['target']==target for a in plan.get('assignments',[])):return False
+        if review and not tag_mode and not reversing and assignment.source!='manual' and assignment.category_id!='other':
+            saved=db.execute('SELECT f.payload,f.input_fingerprint,m.sender,m.subject,h.headers,b.body_text FROM semantic_frames f JOIN messages m USING(account_id,message_id) LEFT JOIN message_list_headers h USING(account_id,message_id) LEFT JOIN message_search_content b USING(account_id,message_id) WHERE f.account_id=? AND f.message_id=?',(assignment.account_id,assignment.message_id)).fetchone()
+            frame=json.loads(saved[0]) if saved else {}
+            from email_agent.application.semantic_organizer import row_fingerprint
+            current=dict(account_id=assignment.account_id,message_id=assignment.message_id,sender=saved['sender'],subject=saved['subject'],headers=json.loads(saved['headers']) if saved['headers'] else {},body=saved['body_text'] or '') if saved else {}
+            if not (frame.get('review_decision_version')=='direct-review-1' and saved and saved['input_fingerprint']==row_fingerprint(current) and frame.get('rebuild_id')==review and frame.get('quality_verified') and frame.get('understood') and not frame.get('analysis_reason') and frame.get('input_coverage',{}).get('body_complete')):
+                return False  # No local rule/template may classify unread review mail.
+            if frame.get('review_decision_version')=='direct-review-1' and frame.get('suggested_category_id')!=assignment.category_id:
+                proposal=db.execute("SELECT payload FROM semantic_taxonomy_proposals WHERE account_id=? AND id=? AND status='approved'",(assignment.account_id,approved_proposal)).fetchone() if approved_proposal else None
+                plan=json.loads(proposal[0]) if proposal else {}
+                if not any(a['message_id']==assignment.message_id and a['target']==assignment.category_id for a in plan.get('assignments',[])):return False
+
         db.execute("""INSERT INTO message_category_assignments
             (account_id,message_id,category_id,source,status,reason,rule_version)
             VALUES (:account_id,:message_id,:category_id,:source,:status,:reason,:rule_version)
@@ -281,22 +326,27 @@ class SQLiteMessageCategoryRepository:
     def propose_review(self, message, reason):
         if message.label_ids is None:
             return  # Unknown labels cannot invalidate earlier evidence.
-        labels = json.dumps(sorted(message.label_ids))
         with closing(sqlite3.connect(self._db_path)) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            stale = db.execute("SELECT id FROM placement_reviews WHERE account_id=? AND message_id=? AND status='proposed' AND (labels_json != ? OR ? IS NULL)", (message.account_id,message.id,labels,reason)).fetchall()
-            for (review_id,) in stale:
-                db.execute("UPDATE placement_reviews SET status='superseded' WHERE id=?", (review_id,))
-                db.execute("INSERT INTO placement_audit(review_id,decision,reason) VALUES (?,'superseded','Gmail label evidence changed')", (review_id,))
-            if reason:
-                cursor = db.execute("INSERT OR IGNORE INTO placement_reviews(account_id,message_id,labels_json,reason) VALUES (?,?,?,?)", (message.account_id,message.id,labels,reason))
-                if not cursor.rowcount:
-                    prior = db.execute("SELECT id FROM placement_reviews WHERE account_id=? AND message_id=? AND labels_json=? AND status='superseded'", (message.account_id,message.id,labels)).fetchone()
-                    if prior:
-                        db.execute("UPDATE placement_reviews SET status='proposed',reason=? WHERE id=?", (reason,prior[0]))
-                        db.execute("INSERT INTO placement_audit(review_id,decision,reason) VALUES (?,'proposed',?)", (prior[0],reason))
-                if cursor.rowcount:
-                    db.execute("INSERT INTO placement_audit(review_id,decision,reason) VALUES (?,'proposed',?)", (cursor.lastrowid,reason))
+            self.propose_review_in_transaction(db,message,reason)
+
+    @staticmethod
+    def propose_review_in_transaction(db,message,reason):
+        if message.label_ids is None:return
+        labels=json.dumps(sorted(message.label_ids))
+        stale = db.execute("SELECT id FROM placement_reviews WHERE account_id=? AND message_id=? AND status='proposed' AND (labels_json != ? OR (? IS NULL AND reason NOT LIKE 'AI review:%'))", (message.account_id,message.id,labels,reason)).fetchall()
+        for (review_id,) in stale:
+            db.execute("UPDATE placement_reviews SET status='superseded' WHERE id=?", (review_id,))
+            db.execute("INSERT INTO placement_audit(review_id,decision,reason) VALUES (?,'superseded','Gmail label evidence changed')", (review_id,))
+        if reason:
+            cursor = db.execute("INSERT OR IGNORE INTO placement_reviews(account_id,message_id,labels_json,reason) VALUES (?,?,?,?)", (message.account_id,message.id,labels,reason))
+            if not cursor.rowcount:
+                prior = db.execute("SELECT id FROM placement_reviews WHERE account_id=? AND message_id=? AND labels_json=? AND status='superseded'", (message.account_id,message.id,labels)).fetchone()
+                if prior:
+                    db.execute("UPDATE placement_reviews SET status='proposed',reason=? WHERE id=?", (reason,prior[0]))
+                    db.execute("INSERT INTO placement_audit(review_id,decision,reason) VALUES (?,'proposed',?)", (prior[0],reason))
+            if cursor.rowcount:
+                db.execute("INSERT INTO placement_audit(review_id,decision,reason) VALUES (?,'proposed',?)", (cursor.lastrowid,reason))
 
     def review(self, account_id, review_id, decision, reason):
         if decision not in ("dismissed", "confirmed_for_manual_action") or not 1 <= len(reason.strip()) <= 500:
@@ -369,10 +419,13 @@ class SQLiteMessageCategoryRepository:
                 ON m.account_id=a.account_id AND m.message_id=a.message_id
                 LEFT JOIN local_message_state s
                 ON s.account_id=a.account_id AND s.message_id=a.message_id
-                WHERE a.account_id=? GROUP BY a.category_id""", (account_id,)).fetchall()
+                WHERE a.account_id=? AND NOT EXISTS(SELECT 1 FROM json_each(m.label_ids) WHERE value='TRASH') GROUP BY a.category_id""", (account_id,)).fetchall()
         return {r[0]: {"new": r[1], "done": r[2], "all": r[3]} for r in rows}
 
-    def mailbox(self, account_id, category, state, search, sort, offset, limit, section='all'):
+    def mailbox(self, account_id, category, state, search, sort, offset, limit, section='all',category_ids=None,workflow='all',outcome='all',document='all',topic='all'):
+        if category_ids is not None:
+            from email_agent.infrastructure.database.canonical_mailbox import canonical_mailbox
+            return canonical_mailbox(self._db_path,account_id,category,category_ids,state,search,sort,offset,limit,section,workflow,outcome,document,topic)
         from email_agent.application.dynamic_sections import discover_sections
         from email_agent.application.job_evidence import job_status
         joins = """FROM message_category_assignments a JOIN messages m
@@ -380,10 +433,11 @@ class SQLiteMessageCategoryRepository:
             LEFT JOIN local_message_state s USING(account_id,message_id)
             LEFT JOIN message_search_content b USING(account_id,message_id)
             LEFT JOIN message_attention n USING(account_id,message_id)
-            WHERE a.account_id=? AND a.category_id=?"""
+            WHERE a.account_id=? AND a.category_id IN (SELECT value FROM json_each(?)) AND NOT EXISTS(SELECT 1 FROM json_each(m.label_ids) WHERE value='TRASH')"""
         filters = """ AND (?='all' OR COALESCE(s.state,'new')=?)
             AND (?='' OR instr(lower(m.sender),lower(?))>0 OR instr(lower(m.subject),lower(?))>0)"""
-        params=(account_id,category,state,state,search,search,search)
+        scope=json.dumps(category_ids or [category])
+        params=(account_id,scope,state,state,search,search,search)
         expression="discovered_section(m.message_id)"
         direction='DESC' if sort=='newest' else 'ASC'
         with closing(sqlite3.connect(self._db_path)) as db:
@@ -398,8 +452,8 @@ class SQLiteMessageCategoryRepository:
                 '''+frame_select+''' a.category_id FROM message_category_assignments a JOIN messages m USING(account_id,message_id)
                 LEFT JOIN message_search_content b USING(account_id,message_id)
                 LEFT JOIN message_list_headers h USING(account_id,message_id)
-                '''+frame_join+''' WHERE a.account_id=? AND a.category_id=? ORDER BY m.message_id''',
-                (account_id,category))]
+                '''+frame_join+''' WHERE a.account_id=? AND a.category_id IN (SELECT value FROM json_each(?)) AND NOT EXISTS(SELECT 1 FROM json_each(m.label_ids) WHERE value='TRASH') ORDER BY m.message_id''',
+                (account_id,scope))]
             from email_agent.application.semantic_organizer import row_fingerprint
             for row in corpus:
                 row['semantic']=json.loads(row.pop('semantic_json')) if row['semantic_json'] else None
@@ -418,7 +472,7 @@ class SQLiteMessageCategoryRepository:
             if section != 'all' and section not in allowed:
                 raise ValueError('Invalid category section')
             db.create_function('discovered_section',1,lambda id: discovered.assignments.get(id,'other'),deterministic=True)
-            counts=db.execute("SELECT SUM(COALESCE(s.state,'new')='new') new,SUM(COALESCE(s.state,'new')='done') done,COUNT(*) total "+joins,(account_id,category)).fetchone()
+            counts=db.execute("SELECT SUM(COALESCE(s.state,'new')='new') new,SUM(COALESCE(s.state,'new')='done') done,COUNT(*) total "+joins,(account_id,scope)).fetchone()
             sections=db.execute('SELECT '+expression+' section_id,COUNT(*) count '+joins+filters+' GROUP BY section_id',params).fetchall()
             selected=" AND (?='all' OR "+expression+'=?)'
             total=db.execute('SELECT COUNT(*) '+joins+filters+selected,(*params,section,section)).fetchone()[0]
@@ -460,14 +514,34 @@ class SQLiteMessageCategoryRepository:
                 LEFT JOIN local_message_state s
                 ON s.account_id=m.account_id AND s.message_id=m.message_id
                 WHERE m.account_id=? AND m.message_id=?""", (account_id, message_id)).fetchone()
-        return dict(row) if row else None
+        result=dict(row) if row else None
+        if result is not None:
+            with closing(sqlite3.connect(self._db_path)) as db:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name='tag_analyses'").fetchone() and db.execute("SELECT 1 FROM sqlite_master WHERE name='semantic_frames'").fetchone():
+                    proof=db.execute("""SELECT f.payload FROM semantic_frames f JOIN tag_analyses x USING(account_id,message_id)
+                      JOIN messages m USING(account_id,message_id) JOIN message_content_state c USING(account_id,message_id)
+                      LEFT JOIN message_list_headers h USING(account_id,message_id)
+                      WHERE f.account_id=? AND f.message_id=? AND f.input_fingerprint=x.input_fingerprint AND x.content_digest IS c.digest
+                      AND c.status='complete' AND x.subject=m.subject AND x.sender=m.sender AND x.headers_json IS COALESCE(h.headers,'{}')""",(account_id,message_id)).fetchone()
+                    if proof:
+                        try:result['retention']=json.loads(proof[0]).get('retention')
+                        except (TypeError,ValueError):pass
+            from email_agent.infrastructure.database.retention_store import current_receipt
+            with closing(sqlite3.connect(self._db_path)) as db:
+                reviewed=current_receipt(db,account_id,message_id)
+                if reviewed:result['retention']=reviewed
+            from email_agent.infrastructure.database.retention_store import current_receipt
+            with closing(sqlite3.connect(self._db_path)) as db:
+                reviewed=current_receipt(db,account_id,message_id)
+                if reviewed:result['retention']=reviewed
+        return result
 
-    def resolve_placement(self, account_id, message_id):
+    def resolve_placement(self, account_id, message_id, *, reason="Gmail restoration succeeded after explicit human confirmation"):
         with closing(sqlite3.connect(self._db_path)) as db, db:
             rows = db.execute("SELECT id FROM placement_reviews WHERE account_id=? AND message_id=? AND status='proposed'", (account_id,message_id)).fetchall()
             for (id,) in rows:
                 db.execute("UPDATE placement_reviews SET status='restored' WHERE id=?", (id,))
-                db.execute("INSERT INTO placement_audit(review_id,decision,reason) VALUES (?,'restored','Gmail restoration succeeded after explicit human confirmation')", (id,))
+                db.execute("INSERT INTO placement_audit(review_id,decision,reason) VALUES (?,'restored',?)", (id,reason))
 
     _REVIEW_SELECT = """SELECT m.message_id,m.sender,m.subject,m.internal_date_ms,m.labels_known,m.label_ids,
         a.category_id,a.status,a.reason,a.source,
@@ -476,11 +550,21 @@ class SQLiteMessageCategoryRepository:
         ON a.account_id=m.account_id AND a.message_id=m.message_id
         WHERE m.account_id=? AND (a.message_id IS NULL OR a.status='needs_review')"""
 
+    def _review_select(self,db,account):
+        from email_agent.infrastructure.database.category_visibility import active_rebuild
+        review=active_rebuild(db,account)
+        if not review:return self._REVIEW_SELECT
+        frames="EXISTS(SELECT 1 FROM semantic_frames f WHERE f.account_id=m.account_id AND f.message_id=m.message_id AND json_extract(f.payload,'$.review_required')=1 AND json_extract(f.payload,'$.rebuild_id')=(SELECT id FROM organization_rebuilds WHERE account_id=m.account_id AND status='active'))"
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='tag_input_holds'").fetchone():return self._REVIEW_SELECT+" AND "+frames
+        from email_agent.infrastructure.database.tag_retry_store import current_hold_sql
+        held=current_hold_sql(db)
+        return self._REVIEW_SELECT.replace("(a.message_id IS NULL OR a.status='needs_review')", "(a.message_id IS NULL OR a.status='needs_review' OR "+held+")")+" AND ("+frames+" OR "+held+")"
+
     def classification_queue(self, account, limit=100, after="", attention="all"):
         with closing(sqlite3.connect(self._db_path)) as db:
             db.row_factory = sqlite3.Row
             extra=" AND NOT EXISTS(SELECT 1 FROM message_attention n WHERE n.account_id=m.account_id AND n.message_id=m.message_id AND n.state IN ('protected','untouched'))" if attention=='required' else " AND EXISTS(SELECT 1 FROM message_attention n WHERE n.account_id=m.account_id AND n.message_id=m.message_id AND n.state='untouched')" if attention=='untouched' else ''
-            rows = db.execute(self._REVIEW_SELECT + extra + """ AND m.message_id>?
+            rows = db.execute(self._review_select(db,account) + extra + """ AND m.message_id>?
                 AND NOT EXISTS (SELECT 1 FROM classification_review_decisions d
                 WHERE d.account_id=m.account_id AND d.message_id=m.message_id
                 AND (d.fingerprint=json_array(a.category_id,a.status,a.source,a.reason,a.rule_version) OR (json_extract(d.fingerprint,'$[0]') IS a.category_id AND json_extract(d.fingerprint,'$[1]') IS a.status AND json_extract(d.fingerprint,'$[2]') IS a.source AND json_extract(d.fingerprint,'$[3]') IS a.reason)))
@@ -500,7 +584,7 @@ class SQLiteMessageCategoryRepository:
     def classification_candidate(self, account, message_id):
         with closing(sqlite3.connect(self._db_path)) as db:
             db.row_factory = sqlite3.Row
-            row = db.execute(self._REVIEW_SELECT + """ AND m.message_id=? AND NOT EXISTS (
+            row = db.execute(self._review_select(db,account) + """ AND m.message_id=? AND NOT EXISTS (
                 SELECT 1 FROM classification_review_decisions d WHERE d.account_id=m.account_id
                 AND d.message_id=m.message_id AND (d.fingerprint=json_array(a.category_id,a.status,a.source,a.reason,a.rule_version) OR (json_extract(d.fingerprint,'$[0]') IS a.category_id AND json_extract(d.fingerprint,'$[1]') IS a.status AND json_extract(d.fingerprint,'$[2]') IS a.source AND json_extract(d.fingerprint,'$[3]') IS a.reason)))""", (account,message_id)).fetchone()
             return self._review_row(row) if row else None
@@ -510,7 +594,7 @@ class SQLiteMessageCategoryRepository:
         with closing(sqlite3.connect(self._db_path)) as db, db:
             db.row_factory = sqlite3.Row
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute(self._REVIEW_SELECT + " AND m.message_id=?", (account,message_id)).fetchone()
+            row = db.execute(self._review_select(db,account) + " AND m.message_id=?", (account,message_id)).fetchone()
             prior = db.execute("SELECT 1 FROM classification_review_decisions WHERE account_id=? AND message_id=? AND fingerprint=?", (account,message_id,fingerprint)).fetchone()
             if row is None or row["fingerprint"]!=fingerprint or prior:
                 raise ValueError("Review changed or already resolved; refresh before deciding")
@@ -521,7 +605,7 @@ class SQLiteMessageCategoryRepository:
 
     def review_counts(self, account):
         with closing(sqlite3.connect(self._db_path)) as db:
-            category = db.execute("SELECT COUNT(*) FROM (" + self._REVIEW_SELECT + " AND NOT EXISTS(SELECT 1 FROM message_attention n WHERE n.account_id=m.account_id AND n.message_id=m.message_id AND n.state IN ('protected','untouched'))" + """ AND NOT EXISTS (
+            category = db.execute("SELECT COUNT(*) FROM (" + self._review_select(db,account) + " AND NOT EXISTS(SELECT 1 FROM message_attention n WHERE n.account_id=m.account_id AND n.message_id=m.message_id AND n.state IN ('protected','untouched'))" + """ AND NOT EXISTS (
                 SELECT 1 FROM classification_review_decisions d WHERE d.account_id=m.account_id AND d.message_id=m.message_id
                 AND (d.fingerprint=json_array(a.category_id,a.status,a.source,a.reason,a.rule_version) OR (json_extract(d.fingerprint,'$[0]') IS a.category_id AND json_extract(d.fingerprint,'$[1]') IS a.status AND json_extract(d.fingerprint,'$[2]') IS a.source AND json_extract(d.fingerprint,'$[3]') IS a.reason))))""", (account,)).fetchone()[0]
             untouched=db.execute("SELECT COUNT(*) FROM message_attention n JOIN message_category_assignments a USING(account_id,message_id) WHERE n.account_id=? AND n.state='untouched' AND a.status='needs_review'",(account,)).fetchone()[0]

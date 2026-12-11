@@ -52,6 +52,8 @@ class PinnedHTTPSConnection(http.client.HTTPSConnection):
 
 
 def post_verified_one_click(url, *, verified_dkim_coverage=False):
+    from email_agent.infrastructure.server_safety import require_mail_write
+    require_mail_write()
     if verified_dkim_coverage is not True:
         raise PermissionError("Independent DKIM coverage evidence is required")
     host, address, path = public_destination(url)

@@ -1,0 +1,17 @@
+import {Inspector} from './Inspector'
+import {ModelActivityChat} from './ModelActivityChat'
+import {useState} from 'react'
+import {useActivity,useActivityClock} from '../api/liveControl'
+export function LiveModels(){
+ const [watch,setWatch]=useState(false)
+ const personal=useActivity('personal',watch),university=useActivity('university',watch)
+ const snapshots=[personal.data,university.data].filter(s=>s!==null)
+ const now=useActivityClock(snapshots.some(s=>s.active.some(r=>(r.lease_until??0)>s.refreshed_at)),Math.max(0,...snapshots.map(s=>s.refreshed_at*1000)),Math.max(0,...snapshots.flatMap(s=>s.active.map(r=>r.lease_until??r.started_at+120))))
+ const failed=personal.failed||university.failed
+ const fresh=snapshots.filter(s=>s&&now/1000-s.refreshed_at<20)
+ const cooldowns=new Map<string,{retry:number;reason:string}>()
+ for(const s of fresh)for(const wait of s.provider_waits??[])if(wait.retry_at>now/1000)cooldowns.set(wait.provider,{retry:Math.max(cooldowns.get(wait.provider)?.retry??0,wait.retry_at),reason:wait.reason})
+ const runs=fresh.flatMap(s=>s?.active??[]).filter(r=>(r.lease_until??r.started_at+120)>now/1000)
+ const waiting=[...cooldowns].filter(([provider])=>!runs.some(r=>r.provider===provider))
+ return <section className="pm-live-models" aria-label="Models working now"><div className="pm-live-models-title"><strong>{runs.length>1?`${runs.length} models working together`:runs.length?'Working now':fresh.length?'No model running now':failed?'Activity unavailable':'Loading activity…'}</strong><button className="v5-small-button" aria-expanded={watch} onClick={()=>setWatch(v=>!v)}>{watch?'Hide analysis':'Watch analysis'}</button>{failed&&<small>Refreshing…</small>}</div>{runs.length?<div className="pm-live-model-list">{runs.map(r=>{const seconds=Math.max(0,Math.floor(now/1000-r.started_at));return <div className="pm-live-model-chip" key={r.id}><i aria-hidden="true"/><div><strong><bdi>{r.provider} · {r.model}</bdi></strong><small>{r.account==='personal'?'Personal':'University'} · {r.task==='Classifying'?'Classifying mail':r.task} · {r.message_count??'—'} messages · {String(Math.floor(seconds/60)).padStart(2,'0')}:{String(seconds%60).padStart(2,'0')}</small></div></div>})}</div>:<small>{!fresh.length?'Refreshing…':fresh.every(s=>s.state==='Paused')?'Organization paused':fresh.some(s=>(s.queued??0)>0)?([...new Set(fresh.filter(s=>(s.queued??0)>0).map(s=>s.wait_detail?.summary).filter(Boolean))].join(' · ')||'Waiting for an eligible model'):'No pending work'}</small>}{!runs.some(r=>r.provider==='ollama')&&fresh.some(s=>s.state==='Memory constrained')&&<small>Ollama · Waiting for safe memory capacity</small>}{runs.length<2&&waiting.length>0&&<Inspector className="pm-model-waiting"><summary>Why are other models waiting?</summary>{waiting.map(([provider,wait])=><p key={provider}><strong>{provider}</strong> · {wait.reason==='network_unavailable'?'Connection interrupted':wait.reason==='provider_rate_limited'?'Quota cooldown':wait.reason==='invalid_analysis_contract'?'Response validation cooldown':'Temporary provider failure'} · Next check <time dateTime={new Date(wait.retry*1000).toISOString()}>{new Date(wait.retry*1000).toLocaleTimeString()}</time></p>)}{fresh.some(s=>s.state==='Memory constrained')&&<p>Local AI is waiting for safe memory capacity.</p>}</Inspector>}{watch&&<ModelActivityChat events={fresh.flatMap(s=>s.mail_activity??[]).map(e=>e.phase==='analyzing'&&!runs.some(r=>r.id===e.id)?{...e,phase:'refreshing'}:e)}/>}</section>
+}

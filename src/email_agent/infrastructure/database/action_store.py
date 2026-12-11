@@ -190,8 +190,10 @@ class SQLiteActionStore:
             db.execute("BEGIN IMMEDIATE")
             current=self._conversation(db,account)
             db.execute("UPDATE chat_requests SET status='interrupted',result=? WHERE account_id=? AND status='running' AND expires<=?",(json.dumps({"text":"Interrupted request; no automatic retry. Inspect history and action results.","results":[],"processor":"local"}),account,time.time()))
-            if db.execute("SELECT 1 FROM chat_requests WHERE account_id=? AND status='running'",(account,)).fetchone() or db.execute("SELECT 1 FROM action_previews WHERE account_id=? AND conversation_id IS NOT NULL AND status='running'",(account,)).fetchone():
+            if db.execute("SELECT 1 FROM action_previews WHERE account_id=? AND conversation_id IS NOT NULL AND status='running'",(account,)).fetchone():
                 raise ValueError("A chat request or approved action is running. Wait or inspect its result before changing conversations.")
+            db.execute("UPDATE chat_requests SET status='interrupted',result=? WHERE account_id=? AND status='running'",
+                       (json.dumps({"text":"Conversation changed; request cancelled.","results":[],"processor":"local"}),account))
             if operation=="select" and not db.execute("SELECT 1 FROM chat_conversations WHERE account_id=? AND id=?",(account,target)).fetchone():
                 raise LookupError("Conversation not found in this account")
             where="account_id=?" if operation=="clear_all" else "account_id=? AND conversation_id=?"
@@ -220,6 +222,8 @@ class SQLiteActionStore:
     def begin_request(self, account, request_id, fingerprint):
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            db.execute("UPDATE chat_requests SET status='interrupted',result=? WHERE account_id=? AND status='running' AND expires<=?",
+                       (json.dumps({"text":"Request expired; no automatic retry.","results":[],"processor":"local"}),account,time.time()))
             row=db.execute("SELECT fingerprint,status,result FROM chat_requests WHERE account_id=? AND request_id=?",(account,request_id)).fetchone()
             if row:
                 if row[0]!=fingerprint: raise ValueError("Request ID already belongs to different input")

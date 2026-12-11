@@ -96,6 +96,16 @@ def digest(value):
     return hashlib.sha256(json.dumps(value,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
 
 
+# New-category planning has an explicit scope contract; routine classification
+# keeps its existing prompt/cache identity.
+TAXONOMY_SYSTEM=SYSTEM+(' For create/split, supply category_scope directly on the change: a reusable future matching purpose, 1..240 characters, and a concise matching name <=60 characters. '
+    'Legacy category_name and category_scope frame attributes are accepted when both fit the short attribute limits; do not duplicate conflicting metadata. '
+    'Do not invent a scope just to fill the field; use null and no create action when unsupported. '
+    'A document type belongs under a canonical primary category, never a new root. Workflow and entity remain independent. '
+    'Return exactly frames and changes, one frame per supplied alias, no invented aliases. Permanent publication requires explicit user approval.')
+SCOPED_PLANNING_VERSION=digest(['section-proposal-normalization-v1',TAXONOMY_SYSTEM,SCHEMA,240])
+
+
 def safe_text(value,limit=None):
     text=str(value or '')
     text=re.sub(r'https?://\S+','[link]',text)
@@ -136,11 +146,12 @@ def local_frame(row):
         from email_agent.application.payment_evidence import payment_state
         lifecycle=payment_state(message.subject,body)
     elif evidence and evidence.category=='orders':
-        state=section_for('orders',message.subject,message.sender,body)
-        lifecycle={'pickup':'Awaiting pickup','shipped':'Shipped','delivered':'Delivered','processing':'Processing','refunds':'Refunded'}.get(state)
-        if state=='refunds' and not re.search(r'\brefund (?:has been |was |is )?(?:issued|processed|confirmed|completed)\b|החזר כספי.{0,30}(?:בוצע|אושר)|تم (?:استرداد|رد) المبلغ',purpose_text(body)+' '+message.subject,re.I):lifecycle='Return / refund correspondence'
-        if state=='processing' and re.search(r'\bawaiting confirmation\b',message.subject,re.I):lifecycle='Awaiting confirmation'
-        message_type='pickup_notice' if state=='pickup' else 'Purchase correspondence'
+        from email_agent.application.literal_mail_facts import facts
+        observed=facts(message.subject,body)
+        stage=observed.get('outcome')
+        lifecycle={'pickup':'Awaiting pickup'}.get(stage.known,stage.known) if stage else None
+        document=observed.get('document')
+        message_type=document.known if document else 'order_updates'
     elif category=='promotions' and status=='classified' and not kind:
         kind='promotion';label='Promotions';message_type='Promotional message'
     elif kind=='conversation':
@@ -173,7 +184,7 @@ def public_summary(row,alias,content_mode='excerpt'):
     if content_mode=='full':
         if not row.get('content_complete'):raise ValueError('Verified full body required; metadata is not a full message')
         sections=full_sections(row.get('body',''))
-        return dict(id=alias,subject=safe_text(row['subject']),sender_domain=safe_text(frame['entity']),excerpt=safe_text(sections['current']),history_context=safe_text(sections['history']),body_complete=True,content_mode='full',category=row['decision'].get('category_id'),user_category=row['decision'].get('category_id') if row['decision'].get('source')=='manual' else None,thread_key=frame['thread_key'],references=frame['references'])
+        return dict(**({'important_contact':True} if row.get('important_contact') else {}),id=alias,subject=safe_text(row['subject']),sender_domain=safe_text(frame['entity']),excerpt=safe_text(sections['current']),history_context=safe_text(sections['history']),body_complete=True,content_mode='full',category=row['decision'].get('category_id'),user_category=row['decision'].get('category_id') if row['decision'].get('source')=='manual' else None,thread_key=frame['thread_key'],references=frame['references'])
     return dict(id=alias,subject=safe_text(row['subject'],240),sender_domain=safe_text(frame['entity'],120),
         excerpt=safe_text(evidence_excerpt(row.get('body',''),600),600),thread_key=frame['thread_key'],references=frame['references'][:4],
         category=(row.get('decision') or {}).get('category_id'),user_category=(row.get('decision') or {}).get('category_id') if (row.get('decision') or {}).get('source')=='manual' else None)
@@ -192,15 +203,11 @@ class SemanticValidationError(ValueError):
         self.code,self.stage=code,stage
 
 
-def status_key(value):
-    key=re.sub(r'[^a-z]+','_',str(value or '').casefold()).strip('_')
-    groups={'applied':{'applied','received','applied_received','application_received','application_acknowledged','acknowledged'},'interview':{'interview','interview_invitation','interview_scheduled'},'rejected':{'rejected','declined','not_selected'},'offer':{'offer','offered','offer_received','job_offer'},'shipped':{'shipped','in_transit','dispatched','on_its_way'},'pickup':{'awaiting_pickup','ready_for_pickup','ready_to_collect'}}
-    groups.update(payment_due={'payment_due','unpaid','awaiting_payment','due'},paid={'paid','payment_received','payment_confirmed'})
-    return next((name for name,values in groups.items() if key in values),key)
+from email_agent.domain.document_types import status_key
 
 
 def validated_model_frame(frame):
-    return frame.get('source')=='gemini' or frame.get('source') in {'ollama','groq','openrouter','cerebras','mistral','openai'} and frame.get('quality_verified') is True and bool(frame.get('model'))
+    return frame.get('source')=='gemini' or frame.get('source') in {'ollama','groq','openrouter','cerebras','mistral','openai','zai','bytez','cloudflare'} and frame.get('quality_verified') is True and bool(frame.get('model'))
 
 
 def supported_application_frame(frame):
@@ -214,14 +221,26 @@ def supported_semantic_purpose(frame):
     return bool(validated_model_frame(frame) and frame.get('understood') and frame.get('confidence',0)>=.9 and not frame.get('analysis_reason') and frame.get('input_coverage',{}).get('body_complete') and status_key(frame.get('primary_intent')) not in generic and any(fact.get('field')=='excerpt' for fact in frame.get('evidence',[])))
 
 
-def validate_model(raw,summaries,local_frames,category_ids,require_complete=True):
+def paid_purchase_target(local,target):
+    """A locally evidenced paid purchase receipt can also belong to Shopping.
+
+    Unpaid invoices and security messages do not meet this narrow exception.
+    Shared by validation and persistence so accepted results can actually save.
+    """
+    from email_agent.domain.canonical_taxonomy import primary_id
+    from email_agent.application.semantic_dimensions import dimensions
+    facts=dimensions(local)
+    return primary_id(local.get('category_hint'))=='finance' and primary_id(target)=='shopping' and facts.document_type=='receipt' and facts.payment_status=='paid'
+
+
+def validate_model(raw,summaries,local_frames,category_ids,require_complete=True,category_families=None,scope_checked_categories=()):
     if not isinstance(raw,str) or len(raw)>60000:raise ValueError('Invalid organizer response')
     value=json.loads(raw)
     if not isinstance(value,dict) or set(value)!={'frames','changes'} or not isinstance(value['frames'],list) or not isinstance(value['changes'],list) or len(value['changes'])>4:raise ValueError('Invalid organizer fields')
     allowed={s['id']:s for s in summaries};frames={}
     for item in value['frames']:
         if not isinstance(item,dict) or set(item) not in ({'id',*FRAME_FIELDS},{'id','category_id',*FRAME_FIELDS}) or item['id'] not in allowed or item['id'] in frames:raise ValueError('Invalid semantic identity')
-        for key,bound in [('primary_intent',60),('message_type',60),('status',40),('entity',80)]:
+        for key,bound in [('primary_intent',240),('message_type',60),('status',40),('entity',80)]:
             field=item[key]
             if field is None and key in ('status','entity'):continue
             if not isinstance(field,str) or not 1<=len(field.strip())<=bound or any(ord(c)<32 for c in field):raise ValueError('Invalid semantic label')
@@ -255,8 +274,20 @@ def validate_model(raw,summaries,local_frames,category_ids,require_complete=True
         result['suggested_category_id']=item.get('category_id')
         from email_agent.application.semantic_dimensions import dimensions,dimension_payload
         independent=dimensions(item)
-        paid_purchase_receipt=base.get('category_hint')=='bills' and item.get('category_id')=='orders' and independent.document_type=='receipt' and independent.payment_status=='paid' and status_key(base.get('status'))=='paid'
-        if base.get('category_hint') in {'security','bills'} and item.get('category_id') not in (None,base['category_hint']) and not paid_purchase_receipt:
+        from email_agent.domain.canonical_taxonomy import primary_id
+        baseline_category=primary_id(base.get('category_hint')) or base.get('category_hint')
+        target_category=primary_id(item.get('category_id')) or (category_families or {}).get(item.get('category_id')) or item.get('category_id')
+        # A primary-only request deliberately omits document/payment fields.
+        # The existing paid-purchase exception must use independent local facts,
+        # rather than requiring those omitted fields to be generated again.
+        paid_purchase_receipt=paid_purchase_target(base,item.get('category_id')) and independent.document_type in ('receipt','unknown') and independent.payment_status in (None,'paid')
+        # Legacy IDs describe a fixed taxonomy, not the semantics of an
+        # approved organic definition. Only the explicitly scope-verified path
+        # may defer an unmapped root to independent definition/body entailment.
+        # Canonical IDs retain their contradiction guards; legacy family tags
+        # cannot replace the actual definition of an organic root.
+        organic_scope=item.get('category_id') in scope_checked_categories and primary_id(item.get('category_id')) is None
+        if not organic_scope and ((baseline_category in {'security','finance'} and target_category not in (None,baseline_category) and not paid_purchase_receipt) or baseline_category=='shopping' and base.get('understood') and target_category=='promotions'):
             result['analysis_reason']='conflicting_category_evidence'
         if re.search(r'\bif you (?:have |already )?(?:completed|submitted)|\bif you are still (?:working on|completing) (?:the|your) application',allowed[item['id']].get('excerpt',''),re.I) and not base['status']:
             result.update(status=None,status_note='Conditional submission does not establish a completed application')
@@ -292,7 +323,7 @@ def validate_model(raw,summaries,local_frames,category_ids,require_complete=True
     return frames,changes
 
 
-def validate_batch(raw,summaries,local_frames,category_ids):
+def validate_batch(raw,summaries,local_frames,category_ids,*,category_families=None,scope_checked_categories=()):
     """Keep independently valid frames without accepting invalid evidence."""
     if not isinstance(raw,str) or len(raw)>60000:raise SemanticValidationError('batch_size')
     value=json.loads(raw)
@@ -302,14 +333,63 @@ def validate_batch(raw,summaries,local_frames,category_ids):
         if not isinstance(item,dict) or not isinstance(item.get('id'),str) or item['id'] not in allowed or item['id'] in seen:raise SemanticValidationError('batch_identity')
         alias=item['id'];seen.add(alias)
         try:
-            accepted,_=validate_model(json.dumps(dict(frames=[item],changes=[])),summaries,local_frames,category_ids,False)
+            canonical=dict(item)
+            # Some adapters emit redundant empty optional containers. They assert
+            # no action/fact: discard only those no-ops, then validate every
+            # remaining field and every nonempty quote through the strict path.
+            # Nonempty nested actions, unknown keys and fabricated quotes remain
+            # invalid; a frame must still contain grounded nonempty evidence.
+            if canonical.get('changes')==[]:canonical.pop('changes')
+            # An explicitly null optional attribute asserts no value. Removing
+            # that no-op does not establish application/payment/workflow facts.
+            attrs=canonical.get('attributes')
+            if isinstance(attrs,list) and len(attrs)<=4:
+                canonical['attributes']=[attr for attr in attrs if not (isinstance(attr,dict) and set(attr)=={'key','value'} and isinstance(attr['key'],str) and re.fullmatch(r'[a-z][a-z0-9_]{0,31}',attr['key']) and attr['value'] is None)]
+            evidence=canonical.get('evidence')
+            if isinstance(evidence,list) and len(evidence)<=4:
+                canonical['evidence']=[fact for fact in evidence if not (isinstance(fact,dict) and set(fact)=={'field','quote'} and fact['field'] in ('subject','excerpt','history_context') and isinstance(fact['quote'],str) and not fact['quote'].strip())]
+                # Some JSON-object models quote a complete paragraph rather
+                # than a short span. Preserve ALL of it as adjacent evidence
+                # items only after verifying the complete quote is literal.
+                # Never truncate, repair paraphrases or accept missing text.
+                literal=[]
+                source=next((s for s in summaries if s['id']==alias),{})
+                for fact in canonical['evidence']:
+                    if isinstance(fact,dict) and set(fact)=={'field','quote'} and fact['field'] in ('subject','excerpt','history_context') and isinstance(fact['quote'],str) and len(fact['quote'])>180 and evidence_text(fact['quote']) in evidence_text(source.get(fact['field'],'')):
+                        quote=fact['quote']
+                        literal.extend(dict(field=fact['field'],quote=quote[i:i+180]) for i in range(0,len(quote),180))
+                    else:literal.append(fact)
+                if len(literal)<=4:canonical['evidence']=literal
+            metadata={k:canonical.pop(k) for k in ('category_name','category_scope') if k in canonical}
+            if metadata=={'category_name':None,'category_scope':None}:metadata={}
+            if metadata and (set(metadata)!={'category_name','category_scope'} or any(not isinstance(v,str) or not 1<=len(v.strip())<=(60 if k=='category_name' else 240) or any(ord(c)<32 for c in v) for k,v in metadata.items())):raise SemanticValidationError('invalid_category_scope')
+            accepted,_=validate_model(json.dumps(dict(frames=[canonical],changes=[])),summaries,local_frames,category_ids,False,category_families,scope_checked_categories)
+            for key,val in metadata.items():
+                attrs=accepted[alias]['attributes']
+                if key in attrs and attrs[key]!=val:raise SemanticValidationError('conflicting_category_scope')
+                attrs[key]=val
             frames.update(accepted)
         except (ValueError,TypeError,KeyError) as exc:issues.append(dict(id=alias,stage=getattr(exc,'stage','schema'),code=getattr(exc,'code','invalid_frame')))
     issues.extend(dict(id=alias,stage='response',code='missing_frame') for alias in sorted(allowed-seen))
     for change in value['changes']:
         try:
-            _,accepted=validate_model(json.dumps(dict(frames=[],changes=[change])),summaries,local_frames,category_ids,False)
+            if not isinstance(change,dict):raise SemanticValidationError('invalid_proposal')
+            canonical=dict(change);scope=canonical.pop('category_scope',None)
+            parent=canonical.pop('parent_id',None)
+            if parent is not None:
+                from email_agent.domain.canonical_taxonomy import PRIMARY_IDS
+                if parent not in category_ids:raise SemanticValidationError('invalid_category_parent')
+            _,accepted=validate_model(json.dumps(dict(frames=[],changes=[canonical])),summaries,local_frames,category_ids,False)
+            if parent is not None:
+                for c in accepted:c['parent_id']=parent
             if not set(change['message_ids'])<=set(frames):raise SemanticValidationError('proposal_has_unvalidated_members')
+            if scope is not None:
+                if change['action'] not in ('create','split') or not isinstance(scope,str) or not 1<=len(scope.strip())<=240 or any(ord(c)<32 for c in scope) or len(change['name'])>60:raise SemanticValidationError('invalid_category_scope')
+                attrs={id:{**frames[id]['attributes'],'category_name':change['name'],'category_scope':scope.strip()} for id in change['message_ids']}
+                for id in attrs:
+                    if any(key in frames[id]['attributes'] and frames[id]['attributes'][key]!=attrs[id][key] for key in ('category_name','category_scope')):raise SemanticValidationError('conflicting_category_scope')
+                for id in attrs:frames[id]['attributes']=attrs[id]
+                for c in accepted:c['category_scope']=scope.strip()
             changes.extend(accepted)
         except (ValueError,TypeError,KeyError) as exc:issues.append(dict(stage='proposal',code=getattr(exc,'code','invalid_proposal')))
     for frame in frames.values():frame['related_ids']=[id for id in frame['related_ids'] if id in frames]
@@ -321,10 +401,10 @@ def discover_facets(frames,approved=None):
     if approved and approved.get('source')=='user_approved':return approved
     candidates=['status','message_type','primary_intent']
     if approved and approved.get('dimension'):candidates=[approved['dimension'],*candidates]
-    custom=sorted({key for frame in frames for key in frame.get('attributes',{}) if key not in {'entity','company','sender','domain','category_name','category_scope'}})
+    custom=sorted({key for frame in frames for key in frame.get('attributes',{}) if key not in {'entity','company','sender','domain','category_name','category_scope','category_kind','category_domain'}})
     for field in candidates+custom:
         counts=Counter(feature(frame,field) for frame in frames)
-        counts.pop(None,None);counts.pop('',None)
+        counts.pop(None,None);counts.pop('',None);counts.pop('unknown',None)
         counts=Counter({value:count for value,count in counts.items() if count>=2})
         if 1<=len(counts)<=8 and sum(counts.values())>=max(2,len(frames)*.5):
             return dict(dimension=field,labels={value:(approved or {}).get('labels',{}).get(value,value.replace('_',' ').capitalize() if '_' in value else value) for value in sorted(counts)},source='observed_attributes')
@@ -332,6 +412,12 @@ def discover_facets(frames,approved=None):
 
 
 def feature(frame,key):
+    if key=='primary_category':
+        from email_agent.domain.canonical_taxonomy import primary_id
+        return primary_id((frame.get('dimensions') or {}).get(key)) or (frame.get('dimensions') or {}).get(key) or primary_id(frame.get('suggested_category_id')) or primary_id(frame.get('category_hint'))
+    if key=='document_type':
+        from email_agent.domain.document_types import document_type
+        return document_type((frame.get('dimensions') or {}).get(key))
     return frame.get(key) if key in {'status','message_type','primary_intent','entity'} else frame.get('attributes',{}).get(key)
 
 
@@ -385,6 +471,24 @@ def canonical_frames(frames,profile=None):
 def semantic_sections(rows,profile=None):
     frames=[row['semantic'] for row in rows if usable_frame(row.get('semantic'))]
     if not frames:return None
+    if any(f.get('taxonomy_policy')=='organic-taxonomy-3' for f in frames):
+        assignments={};names={}
+        for row in rows:
+            frame=row.get('semantic') or {};attrs=frame.get('attributes') or {}
+            section=attrs.get('section_id') if usable_frame(frame) and frame.get('quality_verified') else None
+            assignments[row['message_id']]=section or 'other'
+            if section:names[section]=attrs.get('section_name',section)
+        if 'other' in assignments.values():names['other']='Unsectioned'
+        return dict(assignments=assignments,names=names,dimension='published_section')
+    # Legacy saved views are retained for compatibility until a fresh review.
+    if (profile or {}).get('source')!='user_approved':
+        labels={row['message_id']:(row['semantic'].get('attributes') or {}).get('section_name') for row in rows if usable_frame(row.get('semantic')) and row['semantic'].get('review_decision_version')=='direct-review-1' and row['semantic'].get('quality_verified')}
+        if labels:
+            from email_agent.application.section_matching import match_sections
+            matches,names=match_sections((message_id,dict(section_label=name)) for message_id,name in labels.items())
+            assignments={row['message_id']:matches.get(row['message_id'],'other') for row in rows}
+            if 'other' in assignments.values():names['other']='Other'
+            return dict(assignments=assignments,names=names,dimension='section_name')
     originals=frames
     frames=canonical_frames(frames,profile)
     frame_map={id(old):new for old,new in zip(originals,frames)}
@@ -395,10 +499,34 @@ def semantic_sections(rows,profile=None):
     counts=Counter(feature(frame,dimension) for frame in frames)
     for row in rows:
         value=feature(frame_map.get(id(row.get('semantic')),{}),dimension)
-        if counts[value]<2 and profile.get('source')!='user_approved':value=None
+        if counts[value]<3 and profile.get('source')!='user_approved':value=None
         if value in profile.get('retired_values',[]):value=None
         value=profile.get('value_map',{}).get(value,value)
         key='facet_'+digest([dimension,value])[:16] if value else 'other'
         assignments[row['message_id']]=key
         names[key]=profile.get('labels',{}).get(value,value) if value else 'Other'
     return dict(assignments=assignments,names=names,dimension=dimension)
+
+def stream_observed_profiles(rows):
+    """Equivalent facet counts without retaining complete semantic frames."""
+    totals=Counter();counts={};custom={}
+    fixed=("status","message_type","primary_intent")
+    ignored={"entity","company","sender","domain","category_name","category_scope","category_kind","category_domain"}
+    for category,frame in rows:
+        totals[category]+=1
+        fields=counts.setdefault(category,{key:Counter() for key in fixed})
+        extra=custom.setdefault(category,set())
+        for key in fixed:fields[key][feature(frame,key)]+=1
+        for key in frame.get("attributes",{}):
+            if key in ignored or key in fixed:continue
+            extra.add(key);fields.setdefault(key,Counter())[feature(frame,key)]+=1
+    result={}
+    for category,total in totals.items():
+        selected=dict(dimension=None,labels={},source="awaiting_analysis")
+        for key in (*fixed,*sorted(custom[category])):
+            values={value:n for value,n in counts[category][key].items() if value not in (None,"","unknown") and n>=2}
+            if 1<=len(values)<=8 and sum(values.values())>=max(2,total*.5):
+                selected=dict(dimension=key,labels={value:value.replace("_"," ").capitalize() if "_" in value else value for value in sorted(values)},source="observed_attributes")
+                break
+        result[category]=selected
+    return result

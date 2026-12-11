@@ -33,9 +33,10 @@ def safe_promotional_selection(message, decision):
 
 class GmailActions:
     def __init__(self, messages, assignments, actions: ActionStore,
-                 provider: Callable[[str], GmailOperations], on_restored=None, cleanup_guard=None, operation_lock=None):
+                 provider: Callable[[str], GmailOperations], on_restored=None, cleanup_guard=None, operation_lock=None, on_decided=None):
         self.messages, self.assignments, self.actions, self.provider = messages, assignments, actions, provider
         self.on_restored,self.cleanup_guard,self.operation_lock=on_restored,cleanup_guard,operation_lock
+        self.on_decided=on_decided
 
     def _context(self, account, id):
         if account not in ("personal", "university"):
@@ -122,6 +123,7 @@ class GmailActions:
                 if updated is None or (operation=="trash" and "TRASH" not in updated) or (operation=="restore" and ("TRASH" in updated or ("TRASH" not in labels and "SPAM" in labels and ("SPAM" in updated or "INBOX" not in updated)))):
                     raise ValueError("Requested Gmail label change was not verified")
                 self.messages.update_labels(account, message_id, updated)
+                if self.on_decided:self.on_decided(account,message_id,operation)
                 if preview["payload"]["operation"] == "restore" and not set(updated) & {"SPAM", "TRASH"}:
                     self.assignments.resolve_placement(account, message_id)
                 if preview["payload"].get("keep_after_restore"):self.on_restored(account,message_id)

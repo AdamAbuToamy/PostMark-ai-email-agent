@@ -55,7 +55,9 @@ class MailManagementTests(Base):
         self.add_mail('manual');self.classifier.manual('personal','manual','other','User protected correspondence')
         self.add_mail('important',labels=('INBOX','IMPORTANT'));self.add_mail('unknown',labels=None)
         self.scan_all();rows={row['message_id']:row for row in self.manager.listing('personal','protected')['items']}
-        for id in ['order','receipt','security','jobs','university','personal','manual','important','unknown']:self.assertIn(id,rows)
+        for id in ['order','receipt','security','jobs','university','personal','manual','important']:self.assertIn(id,rows)
+        self.assertNotIn('unknown',rows)
+        self.assertIn('unknown',[r['message_id'] for r in self.manager.listing('personal','needs_review')['items']])
         self.assertIn('Order',rows['order']['reason']);self.assertIn('Manual',rows['manual']['reason']);self.assertEqual(self.assignments.message_details('personal','manual')['source'],'manual')
         self.assertEqual(self.manager.evaluate('personal','ad')['verdict'],'eligible')
 

@@ -1,3 +1,4 @@
+import math
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from google_auth_httplib2 import AuthorizedHttp
@@ -13,10 +14,12 @@ class GmailClient:
     """Handles read-only communication with Gmail API."""
 
     def __init__(self, credentials: Credentials, before_attempt=None,max_attempts=6,timeout=30):
+        if type(timeout) not in (int,float) or not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("Gmail timeout must be a finite positive number")
         self._max_attempts=max_attempts
         self._before_attempt=before_attempt
         self._wire_budget=before_attempt is not None
-        transport=httplib2.Http(timeout=30)
+        transport=httplib2.Http(timeout=timeout)
         scoped_credentials=credentials
         if before_attempt:
             from email_agent.infrastructure.gmail.bounded_http import BudgetHTTP
@@ -33,6 +36,10 @@ class GmailClient:
         )
 
     def _execute(self, request, attempts=6):
+        from email_agent.infrastructure.server_safety import require_mail_network, require_mail_write
+        require_mail_network()
+        if getattr(request, 'method', 'GET').upper() not in ('GET', 'HEAD'):
+            require_mail_write()
         gate = getattr(self, "_gate", None)
         if gate is None:
             gate = self._gate = RequestGate()
@@ -181,6 +188,15 @@ class GmailClient:
             return self._execute(self._service.users().messages().modify(userId="me", id=message_id,
                 body={"removeLabelIds": ["SPAM"], "addLabelIds": ["INBOX"]}), attempts=1)
         raise ValueError("Message is not in Spam or Trash")
+
+    def restore_to_inbox(self, message_id, labels):
+        """Explicitly authorized recovery; preserve unrelated labels and unread state."""
+        if not set(labels) & {'SPAM', 'TRASH'}:
+            raise ValueError('Message is not in Spam or Trash')
+        if 'TRASH' in labels:
+            self._execute(self._service.users().messages().untrash(userId='me', id=message_id), attempts=1)
+        return self._execute(self._service.users().messages().modify(userId='me', id=message_id,
+            body={'removeLabelIds': ['SPAM'], 'addLabelIds': ['INBOX']}), attempts=1)
 
     def get_raw_message(self, message_id):
         """Explicit bounded read for independent DKIM verification, never bulk sync."""

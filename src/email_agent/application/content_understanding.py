@@ -53,9 +53,10 @@ def content_purpose(subject: str, body: str = '') -> ContentEvidence | None:
     transaction = r'\b(?:your (?:order|parcel|package|shipment).{0,65}(?:shipped|delivered|ready for (?:pickup|collection)|confirmed)|order (?:number|confirmation)|tracking (?:number|id))\b|החבילה שלך.{0,35}(?:נמסרה|נשלחה|לאיסוף)|מספר (?:הזמנה|מעקב)|تم (?:شحن|تسليم) طلبك'
     # A pickup state needs parcel/order context; collecting an identity card
     # or an official document is not an order merely because it is ready.
-    from email_agent.application.smart_sections import section_for
+    from email_agent.application.literal_mail_facts import facts
     parcel_context=bool(re.search(r'\b(?:parcel|package|shipment|order)\b|משלוח|חבילה|طرد|شحنة',text))
-    pickup=parcel_context and section_for('orders','', '',text)=='pickup'
+    observed=facts('',text).get('outcome') if parcel_context else None
+    pickup=bool(observed and observed.known=='pickup')
     if re.search(transaction,text) or pickup:
         return ContentEvidence('transaction_updates','Order updates','orders','content_transaction_context',icon='package')
     academic = r'\b(?:your (?:lecture|course|exam)|lecture (?:schedule|cancelled|canceled|materials)|course (?:materials|timetable|registration)|assignment (?:due|deadline)|exam (?:schedule|results))\b|עדכון (?:הרצאה|בקורס)|חומרי (?:הקורס|הרצאה)|מערכת שעות|موعد (?:المحاضرة|الامتحان)'

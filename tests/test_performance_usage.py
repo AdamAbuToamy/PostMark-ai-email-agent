@@ -28,13 +28,16 @@ class PerformanceTests(unittest.TestCase):
         self.assertNotEqual(key,HybridOrganizer.evidence_key({**row,'body':'Changed evidence'},new))
         self.assertNotEqual(key,HybridOrganizer.evidence_key(row,[{'id':'other','name':'Renamed purpose'}]))
 
-    def test_compact_prompt_keeps_complete_body_and_historical_cache_identity(self):
+    def test_compact_prompt_keeps_complete_body_and_stable_request_identity(self):
         self.add('m','Message purpose')
         body='Current Arabic العربية Hebrew עברית English. '+('meaningful evidence '*3000)
         self.messages.record_search_content('personal','m',body,complete=True)
         h=HybridOrganizer(self.hybrid,self.engine,Mock());row=self.store.message_row('personal','m')
         summary,data,schema,key,bound=h.inputs('personal',row,self.store.model_catalog('personal'))
-        self.assertEqual(data['messages'][0]['excerpt'],summary['excerpt'])
+        from email_agent.application.evidence_references import spans
+        body_spans=[(id,text) for id,field,text in spans(summary) if field=='excerpt']
+        self.assertEqual(''.join(text for _,text in body_spans),summary['excerpt'])
+        self.assertEqual(data['messages'][0]['excerpt'],''.join('['+id+']'+text for id,text in body_spans))
         self.assertIn('meaningful evidence '*500,summary['excerpt'])
         self.assertLess(len(SINGLE_MESSAGE_SYSTEM),len(SYSTEM)*.65)
         self.assertEqual(schema['properties']['changes']['maxItems'],0)
@@ -73,7 +76,7 @@ class PerformanceTests(unittest.TestCase):
             for item in group['_items']:
                 self.assertIsNone(item.body);self.assertIsNone(item.semantic)
 
-    def test_one_local_planning_step_reuses_its_evidence_snapshot(self):
+    def test_local_planning_uses_bounded_group_evidence_without_mailbox_snapshot(self):
         from unittest.mock import patch
         for id in ('m1','m2'):
             self.add(id,'A message with complete evidence')
@@ -85,9 +88,9 @@ class PerformanceTests(unittest.TestCase):
             row['semantic']=dict(attributes={'category_name':'Field studies','category_scope':'Ongoing scientific correspondence'},source='gemini',understood=True,analysis_reason=None,evidence=[{'field':'excerpt','quote':'Complete known evidence.'}],input_coverage={'body_complete':True})
         with patch.object(self.store,'walk',return_value=[]),patch.object(self.store,'grouping_checkpoint',return_value=None),patch.object(self.store,'grouping_snapshot',return_value=rows) as snapshot,patch.object(self.store,'planning_groups',return_value=[('A',rows),('B',rows)]),patch.object(self.engine,'propose_change') as propose:
             self.engine.organize_local('personal',1)
-        self.assertEqual(snapshot.call_count,1)
+        self.assertEqual(snapshot.call_count,0)
         self.assertEqual(propose.call_count,2)
-        self.assertTrue(all(call.kwargs['rows'] is rows for call in propose.call_args_list))
+        self.assertTrue(all([r['message_id'] for r in call.kwargs['rows']]==[r['message_id'] for r in rows] for call in propose.call_args_list))
 
     def test_profile_stream_matches_full_snapshot_without_mail_bodies(self):
         for id in ('m1','m2'):

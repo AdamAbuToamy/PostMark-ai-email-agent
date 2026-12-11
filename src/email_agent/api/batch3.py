@@ -1,5 +1,6 @@
 """Composition and transport contracts for Chat, approvals and review."""
 import os
+from email_agent.infrastructure.server_safety import server_mode
 from pathlib import Path
 from contextlib import asynccontextmanager, contextmanager
 from typing import Literal
@@ -192,10 +193,32 @@ def register_batch3_routes(app, messages, root, gmail, model_factory=None, unsub
             if owner is None:raise ValueError("Account task is running; wait before confirming")
             try:yield
             finally:cleanup_service.store.release(account,owner)
+    def maintain_publication(account):
+        result=organizer.publish_approved(account)
+        pipeline=getattr(app.state,'tag_pipeline',None)
+        if pipeline is not None and any(r.get('review_pending') for r in result['results']):pipeline.review_published_catalog(account,'validation')
+        return result
+    app.state.publish_approved=maintain_publication
+    def maintain_cleanup(account):
+        from email_agent.infrastructure.server_safety import server_mode
+        if server_mode():return  # Server default: individual approved actions only.
+        try:
+            with sync_lock(account,messages.database_path.parent):
+                cleanup_service.reconcile_pending(account)
+                cleanup_service.run(account)
+        except SyncBusyError:
+            return  # This account's sync must not suppress the other account.
+    from email_agent.infrastructure.database.retention_store import record_feedback
+    def retention_decision(account,id,operation):
+        from contextlib import closing
+        import sqlite3
+        with closing(sqlite3.connect(messages.database_path)) as db,db:
+            record_feedback(db,account,id,'trash' if operation in ('trash','delete') else 'keep','user')
+
     def cleanup_guard(account,id,ignore_action=None):
         message=messages.get(account,id)
         return message is not None and assess(message,assignments.message_details(account,id) or {},cleanup_service.store.policy(account)['exclusions'],(cleanup_service.store.protection(account,message,ignore_action,ignore_system=True) or cleanup_service.store.protection(account,message,ignore_action)),assignments.cleanup_evidence(account,id))['verdict']=='eligible'
-    actions = GmailActions(messages, assignments, store, gmail.actions,on_restored=cleanup_service.store.keep_message,cleanup_guard=cleanup_guard,operation_lock=gmail_operation_lock)
+    actions = GmailActions(messages, assignments, store, gmail.actions,on_restored=cleanup_service.store.keep_message,cleanup_guard=cleanup_guard,operation_lock=gmail_operation_lock,on_decided=retention_decision)
     register_cleanup_routes(app,messages,root,gmail,actions,service=cleanup_service)
     unsubscribe = Unsubscribe(messages, management, store, unsubscribe_verifier or DKIMUnsubscribeVerifier(gmail.client), unsubscribe_sender or post_verified_one_click)
     manual=ManualSubscriptions(messages,management,store,manual_validator or public_destination)
@@ -244,8 +267,42 @@ def register_batch3_routes(app, messages, root, gmail, model_factory=None, unsub
     dispatcher=SemanticDispatch(automation,bounded_factory)
     from email_agent.api.hybrid_ai import register_hybrid_routes
     hybrid,hybrid_store=register_hybrid_routes(app,root,organizer,dispatcher,automation,assistant.settings,quota)
+    from email_agent.application.mail_recovery import MailRecovery
+    from email_agent.infrastructure.database.mail_recovery_store import MailRecoveryStore
+    recovery_store=MailRecoveryStore(organizer_store)
+    recovery_store.initialize()
+    recovery=MailRecovery(recovery_store,messages,assignments,gmail.actions,lambda account,id:cleanup_service.store.keep_message(account,id,learn=False),gmail_operation_lock)
+    app.state.mail_recovery=recovery
+    app.state.mail_recovery_store=recovery_store
+    from email_agent.api.mail_recovery import register_mail_recovery
+    from email_agent.infrastructure.database.mail_action_queue_status import MailActionQueueStatus
+    queue_status=MailActionQueueStatus(organizer_store,recovery_store,hybrid_store)
+    register_mail_recovery(app,recovery_store,gmail.capabilities,lambda account:gmail.client(account,write=True),queue_status.read)
     from email_agent.api.control_center import register_control_center
-    register_control_center(app,messages)
+    register_control_center(app,messages,hybrid_store)
+    from email_agent.application.hybrid_chat import HybridChatModel
+    from email_agent.application.control_center import ControlCenter
+    from email_agent.infrastructure.database.control_center_store import SQLiteControlCenterStore
+    from email_agent.infrastructure.database.continuous_store import ContinuousStore
+    from email_agent.infrastructure.database.chat_evidence import SQLiteChatEvidence
+    chat_evidence = SQLiteChatEvidence(messages.database_path, management)
+    chat_control = ControlCenter(SQLiteControlCenterStore(ContinuousStore(messages.database_path, messages)))
+    def chat_status(account):
+        value = chat_control.overview(account)
+        state = app.state.ai_status_snapshot(account)
+        return {"account": account,
+                **{k: value[k] for k in ("sync", "progress", "new_mail", "awaiting_analysis") if k in value},
+                "engine": {**{k: state.get(k) for k in ("local", "cloud", "preference", "organization_enabled", "work")},
+                           "local_enabled": bool(hybrid_store.provider("ollama")["enabled"]),
+                           "providers": [{k: provider.get(k) for k in ("provider", "enabled", "readiness", "capacity_reason")}
+                                         for provider in state.get("providers", [])]}}
+    chat.status_reader = chat_status
+    chat.content_reader = chat_evidence.message
+    # Explicit test injection retains the independently tested legacy adapter.
+    hybrid_chat_factory = None if model_factory is not None else lambda account: HybridChatModel(
+        hybrid_store, hybrid.inference.providers, account)
+    assistant.hybrid_factory = hybrid_chat_factory
+
     def content_step(account):
         from email_agent.workers.fill_content import build_fill,fill_lock
         import uuid
@@ -267,8 +324,11 @@ def register_batch3_routes(app, messages, root, gmail, model_factory=None, unsub
         if not automation.enabled(account):return dict(processed=0,semantic={'status':'paused'})
         try:
             with fill_lock(messages.database_path.parent),sync_lock(account,messages.database_path.parent):
-                local=organizer.organize_local(account,100)
-                organizer_store.supersede_redundant_local_proposals(account)
+                tag_active=hybrid.tag_pipeline is not None and hybrid.tag_pipeline.evidence.active(account)
+                local=dict(processed=0) if tag_active else organizer.organize_local(account,100)
+            # Legacy local proposals are not owned by the tag pipeline, and
+            # their local history scan must never hold Gmail's account mutex.
+            if not tag_active:organizer_store.supersede_redundant_local_proposals(account)
             # AI has one continuous owner below; the sync timer never dispatches a second batch.
             semantic_result={'status':'continuous_worker'}
             if getattr(app.state,'mail_management',None):app.state.mail_management.refresh_changed(account)
@@ -283,55 +343,109 @@ def register_batch3_routes(app, messages, root, gmail, model_factory=None, unsub
     @asynccontextmanager
     async def chat_lifespan(application):
         async with prior_lifespan(application) as state:
+            for account in ("personal","university"):
+                organizer_store.enable_semantic_fit(account)
             import asyncio
+            from email_agent.application.worker_supervision import supervise,maintain_accounts
+            worker_health={}
+            app.state.ai_worker_health=worker_health
             async def recurring_loop():
-                import logging,time
+                import logging,time,uuid
                 from email_agent.workers.analysis_worker import single_worker
                 logger=logging.getLogger(__name__)
                 while True:
                     try:
                         with single_worker(messages.database_path.parent/'ai_worker.lock'):
                             async def lane(provider):
+                                from email_agent.application.worker_scheduling import FairAccountOrder,provider_account_ready,batch_advanced
+                                accounts=FairAccountOrder(('personal','university'))
                                 while True:
+                                    worker_health['provider:'+provider]['heartbeat_at']=time.time()
+                                    worker_health['provider:'+provider]['phase']='checking_capacity'
                                     advanced=False
+                                    order=accounts.order()
                                     try:
-                                        for account in ('personal','university'):
-                                            if not automation.enabled(account):continue
-                                            choices=await asyncio.to_thread(hybrid_store.candidates,account)
-                                            if not any(m.provider==provider and hybrid_store.healthy(m.provider,m.model) for m in choices):continue
-                                            before=await asyncio.to_thread(hybrid_store.attempt_version,account,provider)
-                                            result=await asyncio.to_thread(hybrid.batch,account,max_items=1,provider=provider)
-                                            after=await asyncio.to_thread(hybrid_store.attempt_version,account,provider)
-                                            advanced=advanced or after!=before or bool(result.get('accepted',0))
+                                        for account in order:
+                                            if hybrid.tag_pipeline is not None and hybrid.tag_pipeline.in_progress(account):continue
+                                            if not await provider_account_ready(automation,hybrid_store,account,provider):continue
+                                            before=await asyncio.to_thread(hybrid_store.attempt_version,account)
+                                            tag_active=hybrid.tag_pipeline is not None and await asyncio.to_thread(hybrid.tag_pipeline.evidence.active,account)
+                                            result=await asyncio.to_thread(hybrid.batch,account,max_items=1,provider=None if tag_active else provider)
+                                            after=await asyncio.to_thread(hybrid_store.attempt_version,account)
+                                            worked=batch_advanced(result,before,after)
+                                            if worked:accounts.served(account)
+                                            advanced=advanced or worked
+                                        worker_health['provider:'+provider]['heartbeat_at']=time.time()
+                                        worker_health['provider:'+provider]['phase']='processing' if advanced else 'waiting_capacity'
                                         await asyncio.sleep(0 if advanced else 10)
                                     except asyncio.CancelledError:raise
                                     except Exception:
-                                        logger.exception('AI provider lane waiting: %s',provider)
+                                        import sys
+                                        await asyncio.to_thread(logger.error,'AI provider lane waiting: %s',provider,exc_info=sys.exc_info())
                                         await asyncio.sleep(30)
+                            async def gmail_actions():
+                                while True:
+                                    worker_health['gmail_actions']['heartbeat_at']=time.time()
+                                    worker_health['gmail_actions']['phase']='verifying_queued_actions'
+                                    def action_error(account,operation,error_type):
+                                        worker_health['gmail_actions']['last_error_type']=error_type
+                                        logger.warning('Gmail action deferred account=%s operation=%s error_type=%s',account,operation,error_type)
+                                    await maintain_accounts(('personal','university'),[
+                                        ('gmail_recovery',lambda account:recovery.step(account) if automation.enabled(account) and not server_mode() else None),
+                                        ('gmail_cleanup',lambda account:maintain_cleanup(account) if automation.enabled(account) else None)],action_error)
+                                    worker_health['gmail_actions']['heartbeat_at']=time.time()
+                                    worker_health['gmail_actions']['phase']='waiting_next_cycle'
+                                    await asyncio.sleep(15)
                             async def maintenance():
                                 while True:
                                     try:
-                                        await asyncio.to_thread(app.state.provider_qualification.step)
+                                        worker_health['maintenance']['heartbeat_at']=time.time()
+                                        def maintenance_error(account,operation,error_type):
+                                            worker_health['maintenance']['last_error_type']=error_type
+                                            logger.warning('Account maintenance deferred account=%s operation=%s error_type=%s',account,operation,error_type)
+                                        await maintain_accounts(('personal','university'),[('publication',maintain_publication),('lifecycle',lambda account:app.state.mailbox_lifecycle.tick(account) if not server_mode() else None),('cleanup_assessment',lambda account:app.state.mail_management.refresh_changed(account) if automation.enabled(account) and getattr(app.state,'mail_management',None) else None)],maintenance_error)
+                                        await asyncio.to_thread(app.state.maintain_cloud_network)
+                                        await asyncio.to_thread(app.state.maintain_cloudflare)
+                                        if not all(hybrid.tag_pipeline is not None and hybrid.tag_pipeline.evidence.active(a) for a in ('personal','university')):
+                                            await asyncio.to_thread(app.state.provider_qualification.step)
                                         for account in ('personal','university'):
-                                            if automation.enabled(account):await asyncio.to_thread(hybrid.refresh_eligibility,account)
+                                            if hybrid.tag_pipeline is not None and hybrid.tag_pipeline.evidence.active(account):continue
+                                            if automation.enabled(account):
+                                                await asyncio.to_thread(hybrid.refresh_eligibility,account,500,defer_busy=True)
+                                                if organizer_store.navigation_policy(account):
+                                                    from email_agent.application.navigation_discovery import NavigationDiscovery
+                                                    await asyncio.to_thread(NavigationDiscovery(hybrid_store,organizer_store,hybrid.inference).refresh_existing,account,60)
                                             if organizer_store.recurring(account).get('enabled'):await asyncio.to_thread(organizer.recurring_step,account)
+                                            if organizer_store.canonical_mode():
+                                                await asyncio.to_thread(app.state.domain_record_store.reconcile,account,16)
+                                                from email_agent.application.section_discovery import VerifiedSectionDiscovery
+                                                await asyncio.to_thread(VerifiedSectionDiscovery(hybrid_store,organizer).step,account)
                                     except asyncio.CancelledError:raise
                                     except Exception:logger.warning('AI maintenance waiting; persisted scopes retained')
                                     await asyncio.sleep(60)
                             # One owner; independent provider lanes, one wire call per provider.
                             from email_agent.application.hybrid_ai import ACTIVE_PROVIDERS
-                            async with asyncio.TaskGroup() as tasks:
-                                for provider in ACTIVE_PROVIDERS:tasks.create_task(lane(provider))
-                                tasks.create_task(maintenance())
+                            session_id=uuid.uuid4().hex
+                            with hybrid_store.connect() as db:
+                                db.execute('INSERT INTO organization_sessions(id,started_at,start_audit_id) VALUES(?,?,(SELECT COALESCE(MAX(id),0) FROM classification_audit))',(session_id,time.time()))
+                            try:
+                                async with asyncio.TaskGroup() as tasks:
+                                    for provider in ACTIVE_PROVIDERS:tasks.create_task(supervise('provider:'+provider,lambda provider=provider:lane(provider),worker_health))
+                                    tasks.create_task(supervise('maintenance',maintenance,worker_health))
+                                    tasks.create_task(supervise('gmail_actions',gmail_actions,worker_health))
+                            finally:
+                                with hybrid_store.connect() as db:db.execute('UPDATE organization_sessions SET ended_at=? WHERE id=?',(time.time(),session_id))
                     except asyncio.CancelledError:raise
                     except Exception:
                         logger.exception('Continuous AI owner waiting; checkpoints retained')
                         await asyncio.sleep(30)
-            recurring_task=asyncio.create_task(recurring_loop())
+            from email_agent.infrastructure.server_safety import dry_run
+            recurring_task=asyncio.create_task(recurring_loop()) if not dry_run() else None
             try: yield state
             finally:
-                recurring_task.cancel()
-                await asyncio.gather(recurring_task,return_exceptions=True)
+                if recurring_task is not None:
+                    recurring_task.cancel()
+                    await asyncio.gather(recurring_task,return_exceptions=True)
                 sessions.close()
                 if callable(getattr(browser,"close",None)):browser.close()
     app.router.lifespan_context=chat_lifespan
@@ -340,9 +454,9 @@ def register_batch3_routes(app, messages, root, gmail, model_factory=None, unsub
         if store.preferences(account)["save_history"]: return chat,assistant,actions,store
         try: transient=sessions.get(account,request.headers.get("X-Postmark-Chat-Session"))
         except ValueError as exc: raise HTTPException(400,str(exc)) from exc
-        remote=GmailActions(messages,assignments,transient,gmail.actions,on_restored=cleanup_service.store.keep_message,cleanup_guard=cleanup_guard,operation_lock=gmail_operation_lock)
-        local=Chat(messages,management,assignments,transient,remote)
-        return local,ChatAssistant(local,transient,quota,models,configured,model_name,configuration),remote,transient
+        remote=GmailActions(messages,assignments,transient,gmail.actions,on_restored=cleanup_service.store.keep_message,cleanup_guard=cleanup_guard,operation_lock=gmail_operation_lock,on_decided=retention_decision)
+        local=Chat(messages,management,assignments,transient,remote,chat_status,chat_evidence.message)
+        return local,ChatAssistant(local,transient,quota,models,configured,model_name,configuration,hybrid_chat_factory),remote,transient
 
     def action_store(account,request,id):
         try:store.get(account,id);return store
@@ -397,7 +511,7 @@ def register_batch3_routes(app, messages, root, gmail, model_factory=None, unsub
     @app.post("/api/gmail/{account}/actions/{action_id}/confirm")
     def confirm_remote(account: str, action_id: str, payload: Approval, request: Request):
         authorize_local_change(request)
-        return execute(account, GmailActions(messages,assignments,action_store(account,request,action_id),gmail.actions,on_restored=cleanup_service.store.keep_message,cleanup_guard=cleanup_guard,operation_lock=gmail_operation_lock).confirm, action_id, payload.approved)
+        return execute(account, GmailActions(messages,assignments,action_store(account,request,action_id),gmail.actions,on_restored=cleanup_service.store.keep_message,cleanup_guard=cleanup_guard,operation_lock=gmail_operation_lock,on_decided=retention_decision).confirm, action_id, payload.approved)
 
     @app.post("/api/chat/{account}/actions/{action_id}/confirm")
     def confirm_local(account: str, action_id: str, payload: Approval, request: Request):

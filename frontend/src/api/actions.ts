@@ -1,3 +1,4 @@
+import { invalidateMailboxSnapshots } from './mailboxCache'
 import { chatSessionHeaders } from './chatSession'
 import type { AccountId } from './emails'
 import { readLocal } from './mailboxes'
@@ -12,9 +13,10 @@ export class LocalActionError extends Error {
   readonly status:number
   constructor(message:string,status:number){super(message);this.name='LocalActionError';this.status=status}
 }
-export async function postLocal<T>(url: string, body: object): Promise<T> {
-  const response = await fetch(url, { method: 'POST', headers: { ...chatSessionHeaders(), 'Content-Type': 'application/json', 'X-Email-Agent-Action': 'message-management' }, body: JSON.stringify(body) })
+export async function postLocal<T>(url: string, body: object, signal?:AbortSignal): Promise<T> {
+  const response = await fetch(url, { method: 'POST', signal, headers: { ...chatSessionHeaders(), 'Content-Type': 'application/json', 'X-Email-Agent-Action': 'message-management' }, body: JSON.stringify(body) })
   if (!response.ok) { const error = await response.json().catch(() => null); const fields=Array.isArray(error?.detail)?error.detail.map((e:{loc?:unknown[]})=>e.loc?.filter(v=>typeof v==='string').join('.')).join(', '):''; throw new LocalActionError(typeof error?.detail === 'string' ? error.detail : fields?`Invalid request fields: ${fields}`:`Postmark request failed (HTTP ${response.status})`,response.status) }
+  if (!/^\/api\/chat\/(personal|university)\/deactivate$/.test(url)) invalidateMailboxSnapshots()
   try{return await response.json() as T}catch{throw new LocalActionError('Postmark returned an unreadable response. No automatic retry was made.',response.status)}
 }
 export const actionApi = {

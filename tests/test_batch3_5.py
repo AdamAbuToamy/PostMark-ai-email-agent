@@ -173,11 +173,11 @@ class SearchApprovalRecoveryTests(Base):
         return ChatAssistant(self.chat,self.store,quota,lambda:model,True),model
 
     def test_realistic_persisted_sender_shapes_unknown_labels_and_unclassified(self):
-        rows=[('a91','personal','AliExpress <postmark-synthetic-4@notice.aliexpress.com>','Order update',None),('a92','personal','=?UTF-8?Q?AliExpress?= <news@ae.aliexpress.com>','عرض لفترة محدودة',None),('a93','personal','Store <newsletter@service.aliexpress.us>','A plain note',('TRASH',))]
+        rows=[('a91','personal','AliExpress <transaction@notice.aliexpress.com>','Order update',None),('a92','personal','=?UTF-8?Q?AliExpress?= <news@ae.aliexpress.com>','عرض لفترة محدودة',None),('a93','personal','Store <newsletter@service.aliexpress.us>','A plain note',('TRASH',))]
         for id,account,sender,subject,labels in rows:self.messages.save(EmailMessage(id,account,sender,subject,1793000000000,labels))
         assistant,model=self.assistant()
         for text in ['اعطني ميلات الي اكسبرس','اعرض رسائل علي اكسبرس','ابحث عن AliExpress','اعطني ميلات الي اكس​برس']:
-            result=assistant.send('personal',text);self.assertEqual(result['processor'],'local');self.assertEqual(result['results'][0]['matched_count'],6)
+            result=assistant.send('personal',text);self.assertEqual(result['processor'],'local');self.assertEqual(result['results'][0]['matched_count'],5)  # Trash is shown only in its dedicated view.
         self.assertEqual(assistant.send('university','اعطني ميلات الي اكسبرس')['results'][0]['matched_count'],3)
         model.generate.assert_not_called()
 
@@ -195,13 +195,13 @@ class SearchApprovalRecoveryTests(Base):
     def test_reject_and_account_deactivation_prevent_mutation(self):
         app=FastAPI();register_batch3_routes(app,self.messages,self.root,Mock())
         with TestClient(app,client=('127.0.0.1',1)) as api:
-            preview=api.post('/api/chat/personal',headers=self.headers,json={'text':'Move this message to Orders','context_ids':['sale1']}).json()['results'][0]['preview']
+            preview=api.post('/api/chat/personal',headers=self.headers,json={'text':'Move this message to Orders','mode':'local','context_ids':['sale1']}).json()['results'][0]['preview']
             self.assertEqual(api.post('/api/actions/university/'+preview['id']+'/reject',headers=self.headers,json={'approved':True}).status_code,404)
             result=api.post('/api/actions/personal/'+preview['id']+'/reject',headers=self.headers,json={'approved':True}).json()
             self.assertEqual(result['status'],'rejected')
             api.post('/api/chat/personal/actions/'+preview['id']+'/confirm',headers=self.headers,json={'approved':True})
             self.assertEqual(self.management.details('personal','sale1')['category_id'],'promotions')
-            second=api.post('/api/chat/personal',headers=self.headers,json={'text':'Move this message to Orders','context_ids':['sale2']}).json()['results'][0]['preview']
+            second=api.post('/api/chat/personal',headers=self.headers,json={'text':'Move this message to Orders','mode':'local','context_ids':['sale2']}).json()['results'][0]['preview']
             self.assertEqual(api.post('/api/chat/personal/deactivate',headers=self.headers,json={}).json()['cancelled'],1)
             self.assertEqual(self.store.get('personal',second['id'])['status'],'cancelled')
 

@@ -18,21 +18,25 @@ class SiliconFlowTests(unittest.TestCase):
   self.adapter=OpenAICompatibleProvider('siliconflow','synthetic-private-key');self.adapter.http=Mock()
   self.cap=ModelCapability('siliconflow','Qwen/Qwen3-8B',131072,structured=True,free=True,validated=True,quality={'en':.95},output_mode='json_object')
  def test_exact_available_zero_price_text_candidates_only(self):
-  self.adapter.http.request.return_value={'data':[{'id':'deepseek-ai/DeepSeek-V3'},{'id':'Pro/Qwen/Qwen3-8B'},{'id':'XingChenAGI/Xing4.0-29B'},{'id':'Qwen/Qwen3-8B'},{'id':'BAAI/bge-m3'},{'id':'unknown/zero','pricing':{'prompt':'0','completion':'0'}}]}
-  models=self.adapter.discover();self.adapter.http.request.assert_called_once_with('/models?type=text&sub_type=chat')
-  self.assertEqual([m['model'] for m in models],['Qwen/Qwen3-8B','XingChenAGI/Xing4.0-29B']);self.assertTrue(all(m['free'] and not m['structured'] for m in models));self.assertFalse(self.adapter.discovery_info['model_access_verified'])
-  self.assertIsNone(siliconflow_free('XingChenAGI/Xing4.0-29B')['open_weights']);self.assertTrue(siliconflow_free('Qwen/Qwen3-8B')['open_weights'])
+  self.assertNotIn('siliconflow',ACTIVE_PROVIDERS)
+  self.store.register(self.cap,time.time()+86400)
+  with self.assertRaisesRegex(ValueError,'retired'):self.store.configure('siliconflow',True)
+  self.assertFalse(self.store.payment_allowed('personal',self.cap))
+  self.assertEqual(self.store.candidates('personal'),[])
  def test_conflicting_price_expired_evidence_and_empty_catalog_block(self):
-  for listing in [{'data':[{'id':'Qwen/Qwen3-8B','pricing':{'prompt':'0','completion':'.2'}}]},{'data':[]}]:
-   self.adapter.http.request.return_value=listing
-   self.assertEqual(self.adapter.discover(),[]);self.assertTrue(self.adapter.discovery_info['authentication_verified']);self.assertIn('No verified zero-price',self.adapter.discovery_info['blocker'])
-  with patch('email_agent.infrastructure.ai.free_catalog.time.time',return_value=10**12):self.assertIsNone(siliconflow_free(self.cap.model));self.assertFalse(self.store.payment_allowed('personal',self.cap))
+  self.assertNotIn('siliconflow',ACTIVE_PROVIDERS)
+  self.store.register(self.cap,time.time()+86400)
+  with self.assertRaisesRegex(ValueError,'retired'):self.store.configure('siliconflow',True)
+  self.assertFalse(self.store.payment_allowed('personal',self.cap))
+  self.assertEqual(self.store.candidates('personal'),[])
  def test_new_provider_does_not_inherit_account_mail_permission(self):
-  self.assertIn('siliconflow',ACTIVE_PROVIDERS);self.store.register(self.cap,time.time()+86400);self.store.configure('siliconflow',True);self.store.record_model_check('personal',self.cap,{'passed':True},'recorded-fixture-proof')
-  self.assertEqual(self.store.candidates('personal'),[]);self.assertEqual(self.store.candidates('university'),[])
-  self.store.authorize_standing('personal',['siliconflow'],'explicit-personal-test-consent')
-  self.assertEqual(len(self.store.candidates('personal')),1);self.assertEqual(self.store.candidates('university'),[])
- def test_adapter_json_object_thinking_control_and_fixed_origin(self):
+  self.assertNotIn('siliconflow',ACTIVE_PROVIDERS)
+  self.store.register(self.cap,time.time()+86400)
+  with self.assertRaisesRegex(ValueError,'retired'):self.store.configure('siliconflow',True)
+  self.assertFalse(self.store.payment_allowed('personal',self.cap))
+  self.assertEqual(self.store.candidates('personal'),[])
+ @patch("email_agent.infrastructure.ai.free_catalog.time.time",return_value=0)
+ def test_adapter_json_object_thinking_control_and_fixed_origin(self,_clock):
   self.assertEqual(ORIGINS['siliconflow'],'https://api.siliconflow.cn/v1')
   self.adapter.http.request.return_value={'model':self.cap.model,'choices':[{'message':{'content':'{"frames":[],"changes":[]}'},'finish_reason':'stop'}],'usage':{'prompt_tokens':4,'completion_tokens':3}}
   result=self.adapter.analyze(self.cap,'instructions',{'messages':[],'catalog':[],'organization_scope':{'synthetic':True}},SCHEMA)

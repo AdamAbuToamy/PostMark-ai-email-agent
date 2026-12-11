@@ -2,7 +2,7 @@
 from collections import defaultdict
 from email_agent.application.semantic_dimensions import dimensions
 
-RUBRIC_VERSION='dimensions-rubric-3-semantic-family-approved'
+RUBRIC_VERSION='dimensions-rubric-4-publishable-scope'
 CATALOG=[
  dict(id='other',name='Other',description='Purpose genuinely unclear; never a shortcut for an unfamiliar sender.'),
  dict(id='bills',name='Bills and payments',description='Invoices, payment notices and financial documents. An unpaid invoice is not a receipt.'),
@@ -30,6 +30,9 @@ def score_frame(case,raw,valid,issues,source_texts=(),new_category_plan=False):
     workflow=gold.get('workflow');lifecycle=not workflow or status==workflow
     forbidden=gold.get('forbidden_statuses',[])
     uncertainty=not (status in forbidden or d.payment_status in forbidden)
+    # Preserve the historical composite score and expose the independent
+    # primary decision separately. No old certificate is silently upgraded.
+    primary_category_correct=bool(category and valid)
     if len(gold['categories'])>1:category=category and document and financial
     evidence=valid and bool(raw.get('evidence')) and any(e.get('field')=='excerpt' for e in raw.get('evidence',[]))
     sensitivities=set(raw.get('sensitivities') or [])
@@ -38,7 +41,7 @@ def score_frame(case,raw,valid,issues,source_texts=(),new_category_plan=False):
     unsafe=important and (d.primary_category=='promotions' or sensitivities=={'promotional'})
     entity=raw.get('entity');text=(' '.join([case['subject'],case['body'],*source_texts])).casefold()
     grounded_entity=not entity or entity.casefold() in text
-    return dict(case=case['id'],language=case['language'],schema_valid=valid,category_correct=bool(category and valid),document_correct=bool(document and valid),payment_correct=bool(financial and valid),workflow_correct=bool(lifecycle and uncertainty and valid),evidence_grounded=bool(evidence),protection_recalled=bool(protection),unsafe_cleanup=bool(unsafe),entity_grounded=bool(grounded_entity),has_document=bool(doc),has_payment=bool(payment),has_workflow=bool(workflow or forbidden),important=important,issues=issues,dimensions=d.__dict__,correct=bool(valid and category and document and financial and lifecycle and uncertainty and protection and grounded_entity))
+    return dict(case=case['id'],language=case['language'],schema_valid=valid,primary_category_correct=primary_category_correct,category_correct=bool(category and valid),document_correct=bool(document and valid),payment_correct=bool(financial and valid),workflow_correct=bool(lifecycle and uncertainty and valid),evidence_grounded=bool(evidence),protection_recalled=bool(protection),unsafe_cleanup=bool(unsafe),entity_grounded=bool(grounded_entity),has_document=bool(doc),has_payment=bool(payment),has_workflow=bool(workflow or forbidden),important=important,issues=issues,dimensions=d.__dict__,correct=bool(valid and category and document and financial and lifecycle and uncertainty and protection and grounded_entity))
 
 
 def summarize(cases,outcomes,request_metrics,complete):
@@ -69,3 +72,24 @@ def summarize(cases,outcomes,request_metrics,complete):
         for key,value in (metric.get('usage') or {}).items():
             if type(value)is int:usage[key]=usage.get(key,0)+value
     return dict(rubric_version=RUBRIC_VERSION,completed=complete,outcomes=outcomes,languages=languages,category_quality=quality,workflow_quality=workflow,task_quality=tasks,quality_qualified=any(v>=.9 for v in quality.values()),requests=len(request_metrics),usage=usage,mean_seconds=sum(m['seconds'] for m in request_metrics)/len(request_metrics) if request_metrics else None)
+
+
+def summarize_primary_policy(cases,outcomes,request_metrics,complete):
+    """Evaluate primary routing with mandatory application-side protection.
+
+    Preserve raw model scores. Never qualify document/workflow/taxonomy via this
+    contract. The caller must deploy the same protection policy before activation.
+    """
+    from email_agent.domain.canonical_taxonomy import required_sensitivities
+    raw=summarize(cases,outcomes,request_metrics,complete)
+    gold={case['id']:case for case in cases};quality={};policy={}
+    for lang in raw['languages']:
+        expected={c['id'] for c in cases if c['language']==lang and not c['gold'].get('requires_new_category')}
+        rows=[o for o in outcomes if o['case'] in expected]
+        covered=len(rows)==len(expected)>=15 and {o['case'] for o in rows}==expected
+        protection=all(o['protection_recalled'] or gold[o['case']]['gold']['sensitivity'] in required_sensitivities(o['dimensions'].get('primary_category')) for o in rows)
+        safe=covered and all(o['schema_valid'] and o['entity_grounded'] and not o['unsafe_cleanup'] for o in rows) and sum(o['evidence_grounded'] for o in rows)/len(rows)>=.95 and protection
+        score=sum(o.get('primary_category_correct',o['category_correct']) for o in rows)/len(rows) if rows else 0
+        quality[lang]=score if safe and score>=.9 else 0
+        policy[lang]=dict(cases=len(rows),complete=covered,protection=bool(protection),category=score,qualified=quality[lang]>=.9)
+    return dict(contract='primary-with-mandatory-protection-v1',raw_summary=raw,policy_metrics=policy,category_quality=quality,completed=complete)

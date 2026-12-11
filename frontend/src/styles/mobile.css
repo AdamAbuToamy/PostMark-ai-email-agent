@@ -1,0 +1,71 @@
+/* Mobile adjustments are isolated so the desktop workspace keeps its layout. */
+.pm-mobile-nav { display:none; }
+.pm-app-install h2 { display:flex; align-items:center; gap:8px; }
+.pm-app-install p,.pm-install-instructions p { line-height:1.65; font-size:14px; }
+.pm-install-instructions h3 { margin:24px 0 8px; font-size:15px; }
+.pm-install-instructions h3:first-child { margin-top:0; }
+
+@media (max-width:780px) {
+  .v5-app { min-height:100dvh; }
+  .pm-dock-shell { display:none; }
+  .pm-mobile-nav { position:fixed; z-index:50; bottom:0; inset-inline:0; display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:4px; padding:8px max(10px,env(safe-area-inset-right)) max(8px,env(safe-area-inset-bottom)) max(10px,env(safe-area-inset-left)); background:#f8faf4f5; border-top:1px solid #56634f55; box-shadow:0 -4px 20px #2030260d; }
+  .pm-mobile-nav button { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:5px; min-width:0; min-height:54px; padding:6px 2px; border:0; border-radius:12px; background:transparent; color:#5d6859; font-size:11px; font-weight:600; }
+  .pm-mobile-nav button[aria-current=page] { background:#deebda; color:#24492d; }
+  .pm-mobile-nav button>svg { flex-shrink:0; }
+  .pm-mobile-nav button>span { max-width:100%; overflow-wrap:anywhere; }
+  .v5-topbar { min-height:64px; padding:10px max(16px,env(safe-area-inset-right)) 10px max(16px,env(safe-area-inset-left)); gap:12px; }
+  .v5-location { min-width:0; flex:1; gap:6px; font-size:11px; }
+  .v5-location strong { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .v5-top-actions { gap:8px; flex:none; }
+  .v5-topbar .v5-command-button { min-width:44px; min-height:44px; justify-content:center; padding:10px; }
+  .v5-command-button span,.v5-command-button kbd,.v5-user-avatar { display:none; }
+  .v5-content { padding:22px 14px calc(100px + env(safe-area-inset-bottom))!important; }
+  .v5-heading { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:20px; }
+  .v5-heading>div:first-child { flex:1 1 45%; min-width:0; }
+  .v5-heading h1 { margin:0; font-size:26px; line-height:1.25; overflow-wrap:anywhere; }
+  .v5-heading>.v5-refresh { min-width:44px; min-height:44px; font-size:0; padding:11px; }
+  .v5-heading>.v5-small-button { min-height:44px; }
+  .v5-main :is(button.v5-small-button,.pm-icon-button,.pm-inspector-trigger,.v5-mailbox-tabs button,.pm-tabs button) { min-height:44px; }
+  .v5-main :is(input:not([type=checkbox]):not([type=radio]),select,textarea),.pm-inspector-dialog :is(input:not([type=checkbox]):not([type=radio]),select,textarea) { min-height:44px; font-size:16px; max-width:100%; }
+  .v5-main select.v5-account-select { width:min(100%,180px); min-width:0; }
+  .v5-section-header,.pm-panel-heading,.pm-settings-title,.pm-provider-card header,.pm-live-heading { flex-wrap:wrap; gap:12px; align-items:center; }
+  .v5-section-header>div,.pm-panel-heading>div,.pm-settings-title>h2,.pm-provider-card header>div { min-width:0; }
+  .v5-mail-section:not(.v5-review):not(.v5-mail-management)>.v5-section-header { flex-direction:row; align-items:flex-start; padding:16px; gap:10px; }
+  .v5-mail-section:not(.v5-review):not(.v5-mail-management)>.v5-section-header>div { flex:1; min-width:110px; }
+  .v5-mail-section:not(.v5-review):not(.v5-mail-management)>.v5-section-header h2 { font-size:18px; }
+  .v5-mail-section:not(.v5-review):not(.v5-mail-management)>.v5-section-header .v5-account-select { width:150px; }
+  .v5-management-toolbar,.v5-mailbox-toolbar,.pm-toolbar,.pm-provider-actions { flex-wrap:wrap; gap:8px; }
+  .v5-management-toolbar>*:not(button),.v5-mailbox-toolbar>*:not(button),.pm-toolbar>.pm-inline-field { min-width:0; flex:1 1 135px; }
+  .v5-mailbox-tabs,.pm-section-chips,.pm-tabs { max-width:100%; overflow-x:auto; overscroll-behavior-x:contain; scrollbar-width:thin; }
+  .v5-mailbox-tabs button,.pm-section-chips button { flex-shrink:0; }
+  .pm-settings .pm-settings-section,.pm-surface,.v5-organization { padding:16px; }
+  .pm-settings-title h2,.pm-panel-heading h2 { font-size:18px; overflow-wrap:anywhere; }
+  .pm-provider-grid,.pm-form-grid,.pm-review-progress { grid-template-columns:minmax(0,1fr); }
+  .pm-provider-card,.pm-usage-panel,.pm-control-settings,.pm-page-stack { min-width:0; }
+  .pm-secondary-metrics { flex-wrap:wrap; gap:12px; }
+  .pm-data-table { font-size:12px; }
+  .pm-coverage-table,.pm-capacity-scroll { max-width:100%; overflow:auto; }
+  .v5-mail-management { --management-gutter:14px; }
+  .v5-detail { width:100%; max-width:100%; padding:20px 16px calc(24px + env(safe-area-inset-bottom)); max-height:100dvh; overflow-y:auto; }
+  .v5-detail-header button,.v5-palette-heading button { min-width:44px; min-height:44px; }
+  .v5-detail h2 { font-size:23px; line-height:1.4; overflow-wrap:anywhere; }
+  .v5-palette { width:calc(100vw - 24px); max-height:calc(100dvh - 32px); margin:0; }
+  .v5-palette-overlay { padding:16px 12px; align-items:flex-start; }
+  .pm-inspector-dialog { width:100%; max-width:100%; max-height:92dvh; margin:auto 0 0; border-radius:20px 20px 0 0; }
+  .pm-inspector-header { padding:16px; gap:12px; }
+  .pm-inspector-header .pm-icon-button { min-width:44px; min-height:44px; }
+  .pm-inspector-content { padding:16px 16px calc(24px + env(safe-area-inset-bottom)); }
+  .pm-mobile-destinations nav { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+  .pm-mobile-destinations button { display:flex; align-items:center; gap:10px; min-height:56px; min-width:0; padding:12px; border:1px solid #56634f33; border-radius:12px; background:#fffaf0; color:#354333; text-align:start; font-size:13px; }
+  .pm-mobile-destinations button>svg { flex-shrink:0; }
+  .pm-mobile-destinations button>span { min-width:0; overflow-wrap:anywhere; }
+  .pm-mobile-destinations button[aria-current=page] { background:#deebda; border-color:#678967; }
+  .pm-mobile-destinations h3 { margin:24px 0 12px; font-size:13px; color:#657060; }
+}
+
+@media (max-width:360px) {
+  .v5-content { padding-inline:10px!important; }
+  .v5-location { font-size:0; }
+  .v5-location strong { font-size:12px; }
+  .pm-mobile-destinations nav { grid-template-columns:minmax(0,1fr); }
+}

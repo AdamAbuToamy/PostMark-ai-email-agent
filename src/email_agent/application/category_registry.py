@@ -19,14 +19,17 @@ class CategoryRegistry:
         return self._repository.resolve(category_id)
     def __init__(self, repository: CategoryRepository):
         self._repository = repository
+        self._initialized = False
 
     def initialize(self) -> None:
+        if self._initialized:return
         self._repository.initialize()
 
         for category_id, name in DEFAULT_CATEGORIES:
             self._repository.ensure_category(
                 category_id, name, "system"
             )
+        self._initialized=True
 
     def categories(self, account_id: str | None = None) -> list[dict]:
         self.initialize()

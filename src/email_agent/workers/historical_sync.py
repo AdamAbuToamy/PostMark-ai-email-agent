@@ -3,6 +3,7 @@ import argparse
 import json
 import logging
 from pathlib import Path
+from email_agent.infrastructure.runtime_paths import project_root
 from email_agent.application.historical_sync import HistoricalSync
 from email_agent.infrastructure.database.sqlite_history_store import SQLiteHistoryStore
 from email_agent.infrastructure.database.message_repository import SQLiteMessageRepository
@@ -10,7 +11,7 @@ from email_agent.infrastructure.gmail.request_policy import sync_lock
 from email_agent.intelligence import build_classifier
 from email_agent.main import build_reader
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = project_root()
 STATE_DB = ROOT / "data" / "historical_sync.db"
 MESSAGE_DB = ROOT / "data" / "email_agent.db"
 LOG = logging.getLogger(__name__)

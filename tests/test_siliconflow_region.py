@@ -17,7 +17,7 @@ class SiliconFlowRegionTests(TestCase):
    with self.assertRaises(ValueError):OpenAICompatibleProvider('siliconflow','private-fixture',value)
   with self.assertRaises(ValueError):siliconflow_endpoint('auto')
  def test_international_auth_success_is_separate_from_free_models(self):
-  adapter=OpenAICompatibleProvider('siliconflow','private-fixture',siliconflow_endpoint('international'));adapter.http=Mock();adapter.http.request.return_value={'data':[{'id':'Qwen/Qwen3-8B'},{'id':'paid/model'}]}
+  adapter=OpenAICompatibleProvider('siliconflow','private-fixture',siliconflow_endpoint('international'));adapter.http=Mock();adapter.http.timeout=20;adapter.http.request.return_value={'data':[{'id':'Qwen/Qwen3-8B'},{'id':'paid/model'}]}
   models=adapter.discover();self.assertEqual(len(models),2);self.assertTrue(all(not m['free'] for m in models));self.assertTrue(adapter.discovery_info['authentication_verified']);self.assertEqual(adapter.discovery_info['region'],'international');self.assertEqual(adapter.discovery_info['free_candidates'],[])
   adapter.http.request.assert_called_once_with('/models?type=text&sub_type=chat')
  def test_bearer_header_and_exact_endpoint_are_used_once(self):
@@ -31,5 +31,5 @@ class SiliconFlowRegionTests(TestCase):
    store=SQLiteHybridStore(Path(directory)/'db');store.initialize();secrets=LocalSecretStore(Path(directory)/'secrets');secrets.put('siliconflow','saved-key-remains')
    cap=ModelCapability('siliconflow','Qwen/Qwen3-8B',131072,free=True,validated=True,structured=True,quality={'en':.99})
    store.register(cap,time.time()+86400);store.record_model_check('personal',cap,{'passed':True},'china-proof');store.authorize_standing('personal',['siliconflow'],'old-china-scope')
-   store.siliconflow_region('international');self.assertEqual(secrets.get('siliconflow'),'saved-key-remains');self.assertFalse(store.payment_allowed('personal',cap));self.assertFalse(store.standing('personal','siliconflow'));self.assertFalse(store.model_checked('personal','siliconflow',cap.model));self.assertEqual(store.candidates('personal'),[])
-   revision=store.credential_revision('siliconflow');store.siliconflow_region('international');self.assertEqual(store.credential_revision('siliconflow'),revision)
+   with self.assertRaisesRegex(ValueError,'retired'):store.configure('siliconflow',True)
+   self.assertEqual(secrets.get('siliconflow'),'saved-key-remains');self.assertEqual(store.candidates('personal'),[])
