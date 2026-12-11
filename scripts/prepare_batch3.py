@@ -1,8 +1,6 @@
 """Explicit offline SQLite backup and additive migration. Never touches tokens."""
 import argparse
-import sqlite3
 import uuid
-from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -15,17 +13,12 @@ def prepare(root):
     from email_agent.infrastructure.database.sqlite_history_store import SQLiteHistoryStore
     data=root/'data'
     data.mkdir(exist_ok=True)
-    backups=root/'backups'
-    backups.mkdir(exist_ok=True)
-    target=backups/('batch3-'+datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')+'-'+uuid.uuid4().hex[:8])
-    target.mkdir(mode=0o700)
+    from email_agent.infrastructure.database.snapshot_registry import SnapshotRegistry
+    registry=SnapshotRegistry(root)
+    target=root/'.runtime/maintenance'/('batch3-'+datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')+'-'+uuid.uuid4().hex[:8])
+    target.mkdir(parents=True,mode=0o700)
     paths=sorted(set(data.glob('*.db')) | set(data.glob('*.sqlite3')))
-    for path in paths:
-        output=target/path.name
-        # Every destination is new, private, and outside the live data directory.
-        output.touch(mode=0o600,exist_ok=False)
-        with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True)) as source, closing(sqlite3.connect(output)) as destination:
-            source.backup(destination)
+    records=[registry.capture(path,'prepare_batch3',str(target),destination=target/path.name) for path in paths]
     messages=SQLiteMessageRepository(data/'email_agent.db')
     messages.initialize()
     messages.initialize_discovery()
@@ -35,6 +28,11 @@ def prepare(root):
     SQLiteCleanupStore(messages.database_path,data/"worker_state.db")
     SQLiteAIQuota(data/'ai_usage.db')
     SQLiteHistoryStore(messages.database_path)
+    registry.finalize([record['id'] for record in records])
+    try:registry.retain()
+    except (ValueError,OSError) as exc:
+        import warnings
+        warnings.warn('Recovery retention deferred; original backups preserved: '+str(exc),RuntimeWarning)
     return target,len(paths)
 
 
