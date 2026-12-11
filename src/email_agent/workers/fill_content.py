@@ -1,9 +1,10 @@
 """One durable readonly content campaign. No cleanup, Gemini or Gmail mutations."""
 import argparse
 from contextlib import contextmanager
-import fcntl
+from email_agent.infrastructure import file_lock as fcntl
 import json
 from pathlib import Path
+from email_agent.infrastructure.runtime_paths import project_root
 from email_agent.application.fill_content import FillContent
 from email_agent.infrastructure.database.content_fill_store import SQLiteContentFillStore
 from email_agent.infrastructure.database.message_repository import SQLiteMessageRepository
@@ -44,7 +45,7 @@ def build_fill(root):
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--campaign',required=True);parser.add_argument('--step',type=int,default=8)
-    args=parser.parse_args();root=Path(__file__).resolve().parents[3]
+    args=parser.parse_args();root=project_root()
     with fill_lock(root/'data'),sync_lock('personal',root/'data'),sync_lock('university',root/'data'):
         service=build_fill(root)
         print(json.dumps(service.run(args.campaign,args.step)))

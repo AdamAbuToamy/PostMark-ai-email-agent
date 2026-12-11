@@ -181,7 +181,7 @@ class PrivacyTests(Base):
         token='temporary-session-one'
         headers={**self.headers,'X-Postmark-Chat-Session':token}
         self.assertEqual(api.post('/api/chat/personal/settings',headers=headers,json={'save_history':False}).status_code,200)
-        sent=api.post('/api/chat/personal',headers=headers,json={'text':'Move this message to Orders','context_ids':['sale1']}).json()
+        sent=api.post('/api/chat/personal',headers=headers,json={'text':'Move this message to Orders','mode':'local','context_ids':['sale1']}).json()
         preview=sent['results'][0]['preview']
         self.assertEqual(len(api.get('/api/chat/personal/history',headers=headers).json()),2)
         self.assertEqual(api.get('/api/chat/personal/history',headers={'X-Postmark-Chat-Session':'another-session-token'}).json(),[])
@@ -268,7 +268,7 @@ class ManualSubscriptionTests(Base):
     def setUp(self):
         super().setUp()
         self.messages.initialize_discovery()
-        message=EmailMessage('reolink','personal','postmark-synthetic-1@mail.reolinksupport.com','Discount sale',100,None)
+        message=EmailMessage('reolink','personal','newsletter@mail.reolinksupport.com','Discount sale',100,None)
         self.messages.save(message);self.classifier.classify(message)
         self.messages.record_list_headers('personal','reolink',{'list-id':'<fixture.reolink.example>','list-unsubscribe':'<https://reolink.example/leave>, <mailto:leave@reolink.example?subject=Unsubscribe>','list-unsubscribe-post':'List-Unsubscribe=One-Click'})
         self.group=next(g for g in observed_subscriptions(self.messages,'personal') if 'reolink' in g['message_ids'])

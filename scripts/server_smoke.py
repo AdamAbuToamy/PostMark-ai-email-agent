@@ -1,0 +1,39 @@
+"""Authenticated container smoke check using synthetic data only."""
+import base64
+import json
+import os
+import time
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+
+def main():
+    base = 'http://127.0.0.1:8000'
+    password = Path(os.environ['EMAIL_AGENT_ADMIN_PASSWORD_FILE']).read_text().strip()
+    value = base64.b64encode((os.environ.get('EMAIL_AGENT_ADMIN_USER', 'adam') + ':' + password).encode()).decode()
+    deadline = time.monotonic() + 180
+    while True:
+        try:
+            with urlopen(base + '/health', timeout=3) as response:
+                assert response.status == 200
+            break
+        except OSError:
+            if time.monotonic() >= deadline:raise
+            time.sleep(1)
+    for path in ('/', '/api/accounts', '/docs', '/openapi.json'):
+        try:
+            urlopen(base + path, timeout=5)
+        except HTTPError as error:
+            assert error.code == 401, (path, error.code)
+        else:
+            raise AssertionError('Unauthenticated route exposed: ' + path)
+    for account in ('personal', 'university'):
+        request = Request(base + '/api/messages?account_id=' + account, headers={'Authorization': 'Basic ' + value})
+        with urlopen(request, timeout=10) as response:
+            assert any(row['id'] == 'demo-' + account for row in json.load(response))
+    print('PASS: health, UI/API/docs authentication, both synthetic mailboxes')
+
+
+if __name__ == '__main__':
+    main()

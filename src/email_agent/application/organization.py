@@ -20,11 +20,13 @@ class OrganizationItem:
     attention: str | None = None
     body: str | None = None
     semantic: dict | None = None
+    input_signature: str | None = None
 
 
 class OrganizationStore(Protocol):
+    def revision(self, account: str) -> int | None: ...
     def decisions(self, account: str) -> dict[str,str]: ...
-    def snapshot(self, account: str, limit: int) -> tuple[list[OrganizationItem], int]: ...
+    def snapshot(self, account: str, limit: int, policy_key: str | None = None) -> tuple[list[OrganizationItem], int]: ...
     def item_cache(self, account: str, version: str) -> dict: ...
     def save_item_cache(self, account: str, version: str, items: dict) -> None: ...
     def apply(self, account: str, key: str, action: str, category: str,
@@ -33,12 +35,14 @@ class OrganizationStore(Protocol):
 
 class Organization:
     LIMIT = 10000
-    CACHE_VERSION = 'v1:'+VERSION+':'+SEMANTIC_VERSION
+    CACHE_VERSION = 'v2:'+VERSION+':'+SEMANTIC_VERSION
 
     def __init__(self, store: OrganizationStore, registry, exclusions):
         self.store, self.registry, self.exclusions = store, registry, exclusions
         self._group_cache={}
         self._item_cache={}
+        self._read_versions={}
+        self._policy_versions={}
 
     @staticmethod
     def validate(account):
@@ -47,16 +51,23 @@ class Organization:
 
     def _groups(self, account):
         self.validate(account)
-        rows, total = self.store.snapshot(account, self.LIMIT)
-        decisions = self.store.decisions(account)
         exclusions = self.exclusions(account)
+        policy_key=hashlib.sha256(json.dumps(exclusions,sort_keys=True).encode()).hexdigest()
+        read_version = self.store.revision(account)
+        if read_version is not None and self._read_versions.get(account)==read_version and self._policy_versions.get(account)==policy_key and account in self._group_cache:
+            return self._group_cache[account][1]
+        rows, total = self.store.snapshot(account, self.LIMIT, policy_key=policy_key)
+        decisions = self.store.decisions(account)
         fingerprint=hashlib.sha256(json.dumps([total,decisions,exclusions],sort_keys=True).encode())
         signatures=[]
         for item in rows:
-            encoded=json.dumps(dict(message=asdict(item.message),decision=item.decision,protection=item.protection,attention=item.attention,body=item.body,semantic=item.semantic),sort_keys=True).encode();fingerprint.update(encoded);signatures.append(hashlib.sha256(encoded).hexdigest())
+            encoded=item.input_signature.encode() if item.input_signature else json.dumps(dict(message=asdict(item.message),decision=item.decision,protection=item.protection,attention=item.attention,body=item.body,semantic=item.semantic),sort_keys=True).encode();fingerprint.update(encoded);signatures.append(hashlib.sha256(encoded).hexdigest())
         revision=fingerprint.hexdigest()
         cached=self._group_cache.get(account)
-        if cached and cached[0]==revision:return cached[1]
+        if cached and cached[0]==revision:
+            self._read_versions[account]=read_version
+            self._policy_versions[account]=policy_key
+            return cached[1]
         groups = {}
         uncertain = []
         counts = Counter()
@@ -79,18 +90,20 @@ class Organization:
                 category, status, reason = current['category_id'], current['status'], current.get('reason', '')
             if status != 'classified' and current.get('source') != 'manual' and len(uncertain)<10:
                 uncertain.append(dict(message_id=message.id,subject=message.subject))
-            key, name, icon = cluster_identity(message, category, reason)
-            semantic=item.semantic or {}
-            semantically_named=semantic.get('understood') and semantic.get('confidence',0)>=.85 and semantic.get('primary_intent') and current.get('source')!='manual'
-            if semantically_named:
-                key='semantic_'+hashlib.sha256(json.dumps([category,semantic['primary_intent'],semantic.get('message_type')]).encode()).hexdigest()[:20]
-                name=semantic['primary_intent'];icon='folder-open'
-            if current.get('source') == 'manual':
-                key += '_manual_' + category
+            if same and len(memo)>4:
+                key,name,icon,semantically_named=memo[4]
+            else:
+                semantic=item.semantic or {}
+                semantically_named=bool(semantic.get('understood') and semantic.get('confidence',0)>=.85 and semantic.get('primary_intent') and current.get('source')!='manual')
+                if semantically_named:
+                    key='semantic_'+hashlib.sha256(json.dumps([category,semantic['primary_intent'],semantic.get('message_type')]).encode()).hexdigest()[:20]
+                    name=semantic['primary_intent'];icon='folder-open'
+                else:key,name,icon=cluster_identity(message,category,reason)
+                if current.get('source') == 'manual':key += '_manual_' + category
             proposed = dict(category_id=category, status=status, source='automatic')
             assessment = memo[3] if same else assess(message, current if current.get('source') == 'manual' else proposed,
                                 exclusions, item.protection,item.body)
-            next_items[message.id]=(signature,policy_key,(category,status,reason),assessment)
+            next_items[message.id]=(signature,policy_key,(category,status,reason),assessment,(key,name,icon,semantically_named))
             counts['attention_'+('protected' if item.protection else item.attention or attention_state(message,current))] += 1
             counts['organized'] += current.get('status') == 'classified'
             counts['locally_understood'] += status == 'classified'
@@ -103,7 +116,7 @@ class Organization:
             group['protected'] += assessment['verdict'] == 'protected'
             group['eligible'] += assessment['verdict'] == 'eligible'
             group['_items'].append(replace(item,body=None,semantic=None))
-            group['_fingerprints'].append(dict(message=asdict(message), decision=current, assessment=assessment, attention=item.attention,semantic=item.semantic))
+            group['_fingerprints'].append(dict(message=asdict(message), decision=current, assessment=assessment, attention=item.attention,input_signature=item.input_signature))
             if len(group['examples']) < 3:
                 group['examples'].append(dict(message_id=message.id, subject=message.subject))
         results = []
@@ -132,6 +145,8 @@ class Organization:
         if changed:self.store.save_item_cache(account,self.CACHE_VERSION,changed)
         self._item_cache[account]=next_items
         self._group_cache[account]=(revision,result)
+        self._read_versions[account]=read_version
+        self._policy_versions[account]=policy_key
         return result
 
     def overview(self, account, offset=0, limit=12, state='all'):

@@ -87,7 +87,12 @@ class GeminiTextModel:
         # constrained-decoding state budget. The application validates all
         # original bounds and exact membership before accepting any output.
         if isinstance(value,list):return [GeminiTextModel._organization_wire_schema(item) for item in value]
-        if isinstance(value,dict):return {key:GeminiTextModel._organization_wire_schema(item) for key,item in value.items() if key not in {'minItems','maxItems','minLength','maxLength','minimum','maximum'}}
+        if isinstance(value,dict):
+            bounds={'minItems':'Minimum items','maxItems':'Maximum items','minLength':'Minimum characters','maxLength':'Maximum characters','minimum':'Minimum value','maximum':'Maximum value'}
+            result={key:GeminiTextModel._organization_wire_schema(item) for key,item in value.items() if key not in bounds}
+            hints=[label+': '+str(value[key])+'.' for key,label in bounds.items() if key in value]
+            if hints:result['description']=' '.join([str(result.get('description','')),*hints]).strip()
+            return result
         return value
 
     def test_connection(self):

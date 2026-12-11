@@ -1,5 +1,6 @@
 """Real on-disk WAL/rollback journals, abrupt process exit and idempotent retry."""
 from contextlib import closing
+from pathlib import Path
 import os
 import sqlite3
 import subprocess
@@ -76,7 +77,7 @@ def stop(db,*args):
 store._learn_content_patterns=stop
 store.apply('personal',sys.argv[3])
 '''
-        r = subprocess.run([sys.executable, '-c', code, str(self.path), str(self.store.categories), p['id']], env={**os.environ, 'PYTHONPATH':'src:tests'}, capture_output=True, text=True)
+        r = subprocess.run([sys.executable, '-X', 'utf8', '-c', code, str(self.path), str(self.store.categories), p['id']], env={**os.environ, 'PYTHONPATH':os.pathsep.join([str(Path('src').resolve()),str(Path('tests').resolve())])}, capture_output=True, text=True)
         self.assertEqual(r.returncode, 73, r.stderr)
         self.store = SQLiteSemanticOrganizerStore(self.path, self.store.categories)
         self.store.initialize()
@@ -100,7 +101,7 @@ class ExitAfterCommit(sqlite3.Connection):
 sqlite3.connect=lambda *args,**kw:connect(*args,**kw,factory=ExitAfterCommit)
 store.apply('personal',sys.argv[3])
 '''
-        r = subprocess.run([sys.executable, '-c', code, str(self.path), str(self.store.categories), p['id']], env={**os.environ,'PYTHONPATH':'src:tests'},capture_output=True,text=True)
+        r = subprocess.run([sys.executable, '-X', 'utf8', '-c', code, str(self.path), str(self.store.categories), p['id']], env={**os.environ,'PYTHONPATH':os.pathsep.join([str(Path('src').resolve()),str(Path('tests').resolve())])},capture_output=True,text=True)
         self.assertEqual(r.returncode, 74, r.stderr)
         self.store = SQLiteSemanticOrganizerStore(self.path, self.store.categories)
         self.store.initialize()

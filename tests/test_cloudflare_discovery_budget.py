@@ -48,6 +48,50 @@ class CloudflareDiscoveryBudgetTests(unittest.TestCase):
         with patch('email_agent.infrastructure.ai.hybrid_providers.JSONTransport.request',request):self.assertEqual(len(p.discover()),1)
         self.assertFalse(p.discovery_info['account_free_verified']);self.assertIn('403',p.discovery_info['free_verification_reason'])
 
+    def test_successful_complete_empty_subscriptions_establish_documented_default_free(self):
+        p=self.provider()
+        def request(http,path,payload=None):
+            return {'success':True,'result':[]} if path=='/subscriptions' else {'success':True,'result':[model()]}
+        with patch('email_agent.infrastructure.ai.hybrid_providers.JSONTransport.request',request):p.discover()
+        self.assertTrue(p.discovery_info['account_free_verified'])
+        self.assertEqual(p.discovery_info['free_verification_source'],'provider_subscriptions_default_free')
+
+    def test_partial_unknown_or_paid_subscription_responses_remain_blocked(self):
+        responses=[{'success':True,'result':[],'result_info':{'total_count':1}},
+                   {'success':True,'result':[],'result_info':{'total_pages':2}},
+                   {'success':False,'result':[]},
+                   {'success':True,'result':[{'state':'Provisioned','price':0,'rate_plan':{'id':'unknown'}}]},
+                   {'success':True,'result':[{'state':'Paid','price':5,'rate_plan':{'id':'WORKERS_PAID'}}]},
+                   {'success':True,'result':[{'state':'Provisioned','price':0,'rate_plan':{'id':'workers_free'}},{'state':'Paid','price':5,'rate_plan':{'id':'WORKERS_PAID'}}]}]
+        for response in responses:
+            with self.subTest(response=response):
+                p=self.provider()
+                def request(http,path,payload=None):return response if path=='/subscriptions' else {'success':True,'result':[model()]}
+                with patch('email_agent.infrastructure.ai.hybrid_providers.JSONTransport.request',request):p.discover()
+                self.assertFalse(p.discovery_info['account_free_verified'])
+
+    def test_json_object_mode_keeps_full_contract_in_prompt_for_local_validation(self):
+        from email_agent.application.hybrid_ai import ModelCapability
+        from email_agent.application.semantic_mail import SCHEMA
+        p=self.provider()
+        def request(http,path,payload=None):
+            self.assertEqual(payload['response_format'],{'type':'json_object'})
+            self.assertIn('related_ids',payload['messages'][0]['content'])
+            self.assertIn('evidence',payload['messages'][0]['content'])
+            self.assertEqual(payload['max_tokens'],2048)
+            return {'choices':[{'finish_reason':'stop','message':{'content':'{}'}}]}
+        with patch('email_agent.infrastructure.ai.hybrid_providers.JSONTransport.request',request):p.analyze(ModelCapability('cloudflare','@cf/vendor/multilingual',32000,output_mode='json_object'),'Fixture system',{},SCHEMA)
+
+    def test_native_cloudflare_errors_retain_codes_and_synthetic_diagnostics_only(self):
+        p=self.provider();p.http.last_capacity={}
+        payload={'success':False,'errors':[{'code':5000,'message':'Invalid JSON schema: unsupported uniqueItems; isolated-test-secret'}]}
+        failure=p.http._failure(payload,400)
+        self.assertEqual(failure.safe_context['code'],'5000')
+        self.assertNotIn('synthetic_error',failure.safe_context)
+        p.http.public_diagnostics=True;failure=p.http._failure(payload,400)
+        self.assertIn('uniqueItems',failure.safe_context['synthetic_error'])
+        self.assertNotIn('isolated-test-secret',str(failure.diagnostic()))
+
     def test_catalog_errors_are_precise_and_missing_account_cannot_send_a_request(self):
         for code in (401,403):
             with patch('email_agent.infrastructure.ai.hybrid_providers.JSONTransport.request',side_effect=ModelFailure('authentication_failed','private',code,code)):

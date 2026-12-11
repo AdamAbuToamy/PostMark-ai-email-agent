@@ -22,6 +22,10 @@ class SQLiteQualificationStore:
             CREATE TABLE IF NOT EXISTS qualification_jobs(id INTEGER PRIMARY KEY,plan_id TEXT,provider TEXT,model TEXT,candidate INTEGER,part INTEGER,case_indexes TEXT,capability TEXT,status TEXT NOT NULL DEFAULT 'pending',attempts INTEGER NOT NULL DEFAULT 0,attempt_id INTEGER,lease REAL NOT NULL DEFAULT 0,due REAL NOT NULL DEFAULT 0,result TEXT,error TEXT,UNIQUE(plan_id,provider,candidate,part));
             CREATE TABLE IF NOT EXISTS qualification_certificates(plan_id TEXT,provider TEXT,model TEXT,payload TEXT NOT NULL,created_at REAL NOT NULL,PRIMARY KEY(plan_id,provider,model));
             ''')
+            # Old approvals retain evidence, but cannot revive retired routes.
+            for provider in {r[0] for r in db.execute('SELECT DISTINCT provider FROM qualification_providers')}-set(ACTIVE_PROVIDERS):
+                db.execute("UPDATE qualification_jobs SET status='skipped',error='provider_retired' WHERE provider=? AND status IN ('pending','retry')",(provider,))
+                db.execute("UPDATE qualification_providers SET stage='blocked',reason='provider_retired',due=0 WHERE provider=? AND stage NOT IN ('finished','blocked')",(provider,))
     def preview(self,providers,selected_models=None):
         selected_models=selected_models or {}
         if not set(selected_models)<=set(providers) or any(not isinstance(m,str) or not 1<=len(m)<=200 for m in selected_models.values()):raise ValueError('Selected models must belong to the requested provider scope')
@@ -169,7 +173,7 @@ class SQLiteQualificationStore:
             with self.hybrid.connect() as db:approved=json.loads(db.execute('SELECT payload FROM qualification_plans WHERE id=?',(plan['id'],)).fetchone()[0])
             policy=next(p for p in approved['providers'] if p['provider']==provider);models=[]
             for item in found:
-                if item['model'] not in policy['allowed_pool'] or provider in ('openrouter','zai','cloudflare','sambanova','siliconflow') and not item.get('free'):continue
+                if item['model'] not in policy['allowed_pool'] or provider in ('openrouter','zai','cloudflare','sambanova','siliconflow','bytez') and not item.get('free'):continue
                 old=existing.get((provider,item['model']))
                 cap=ModelCapability(**old['payload']) if old else ModelCapability(provider,item['model'],max(2048,min(2_000_000,int(item.get('context') or 8192))))
                 cap=replace(cap,free=True,output_mode=item.get('output_mode',cap.output_mode),reasoning=bool(item.get('reasoning',False)),context=max(2048,min(2_000_000,int(item.get('context') or cap.context))))
@@ -200,7 +204,7 @@ class SQLiteQualificationStore:
             db.execute("UPDATE qualification_jobs SET status='blocked',error='interrupted_outcome_unknown' WHERE status='running' AND lease<? AND NOT EXISTS(SELECT 1 FROM hybrid_attempts a WHERE a.id=qualification_jobs.attempt_id AND a.status='done')",(now,))
             if db.execute("SELECT 1 FROM qualification_jobs WHERE status='running' AND lease>?",(now,)).fetchone():return None
             # Recovered siblings retain the same accepted provider wire format.
-            db.execute("""UPDATE qualification_jobs AS j SET capability=(SELECT k.capability FROM qualification_jobs k WHERE k.plan_id=j.plan_id AND k.provider=j.provider AND k.candidate=j.candidate AND json_extract(k.capability,'$.output_mode')='json_object' LIMIT 1) WHERE j.plan_id=? AND j.status IN ('pending','retry') AND json_extract(j.capability,'$.output_mode')='json_schema' AND EXISTS(SELECT 1 FROM qualification_jobs k WHERE k.plan_id=j.plan_id AND k.provider=j.provider AND k.candidate=j.candidate AND json_extract(k.capability,'$.output_mode')='json_object')""",(plan['id'],))
+            db.execute("""UPDATE qualification_jobs AS j SET capability=json_set(j.capability,'$.output_mode','json_object') WHERE j.plan_id=? AND j.status IN ('pending','retry') AND json_extract(j.capability,'$.output_mode')='json_schema' AND EXISTS(SELECT 1 FROM qualification_jobs k WHERE k.plan_id=j.plan_id AND k.provider=j.provider AND k.candidate=j.candidate AND json_extract(k.capability,'$.output_mode')='json_object')""",(plan['id'],))
             jobs=db.execute("SELECT j.* FROM qualification_jobs j JOIN qualification_providers p ON p.plan_id=j.plan_id AND p.provider=j.provider WHERE j.plan_id=? AND p.stage='testing' AND (j.status IN ('pending','retry') OR j.status='running' AND j.lease<=? AND EXISTS(SELECT 1 FROM hybrid_attempts a WHERE a.id=j.attempt_id AND a.status='done')) AND j.due<=? AND p.due<=? ORDER BY j.candidate,j.part,j.id",(plan['id'],now,now,now)).fetchall()
             for row in jobs:
                 prior=db.execute("SELECT 1 FROM qualification_jobs WHERE plan_id=? AND provider=? AND candidate<? AND status NOT IN ('failed','skipped','done','blocked')",(plan['id'],row['provider'],row['candidate'])).fetchone()
@@ -216,11 +220,18 @@ class SQLiteQualificationStore:
         return None
     def admit(self,job,bound):
         from email_agent.application.model_errors import ModelFailure
+        cap=ModelCapability(**job['capability']);output=cap.output_limit
         with self.hybrid.connect() as db:
             p=json.loads(db.execute('SELECT payload FROM qualification_plans WHERE id=?',(job['plan_id'],)).fetchone()[0])
             n,inp,out=db.execute("SELECT COUNT(*),COALESCE(SUM(input_bound),0),COALESCE(SUM(output_bound),0) FROM hybrid_attempts WHERE task_key LIKE ?",('qual:'+job['plan_id']+':%',)).fetchone()
             candidate=db.execute("SELECT COUNT(*) FROM hybrid_attempts a JOIN qualification_jobs j ON substr(a.task_key,1,length('qual:'||j.plan_id||':'||j.id||':try:'))='qual:'||j.plan_id||':'||j.id||':try:' WHERE j.plan_id=? AND j.provider=? AND j.candidate=?",(job['plan_id'],job['provider'],job['candidate'])).fetchone()[0]
-            if not p.get('free_until_quota') and (n>=p['max_requests'] or inp+bound>p['input_tokens'] or out+2048>p['output_tokens'] or candidate>=20):raise ModelFailure('qualification_budget_exhausted','Approved qualification bound reached; remaining work retained')
+            amendment=p.get('approved_output_amendment') or {}
+            if amendment or output>p.get('per_request_output',2048):
+                if (cap.provider!=amendment.get('provider') or cap.model!=amendment.get('model') or output!=amendment.get('per_request_output')
+                    or not set(job['case_indexes'])<=set(amendment.get('case_indexes',[]))
+                    or n+1>amendment.get('combined_requests_max',0) or inp+bound>amendment.get('combined_input_max',0) or out+output>amendment.get('combined_output_max',0)):
+                    raise ModelFailure('qualification_budget_exhausted','Output amendment missing or exhausted; original approval retained')
+            if not p.get('free_until_quota') and (n>=p['max_requests'] or inp+bound>p['input_tokens'] or out+output>p['output_tokens'] or candidate>=20):raise ModelFailure('qualification_budget_exhausted','Approved qualification bound reached; remaining work retained')
     def bind(self,job,attempt):
         with self.hybrid.connect() as db:db.execute('UPDATE qualification_jobs SET attempt_id=? WHERE id=?',(attempt,job['id']))
     def defer_job(self,job,reason):
@@ -239,7 +250,14 @@ class SQLiteQualificationStore:
         transient=failure.state in ('provider_rate_limited','provider_unavailable','network_unavailable')
         with self.hybrid.connect() as db:
             current=db.execute('SELECT attempts FROM qualification_jobs WHERE id=?',(job['id'],)).fetchone()[0]
-            if job['provider'] in ('groq','openrouter','cerebras','mistral') and failure.http_status==400 and (getattr(failure,'safe_context',{}).get('code')=='json_validate_failed' or getattr(failure,'safe_context',{}).get('reason_class')=='schema_compatibility' or getattr(failure,'safe_context',{}).get('reason_class')=='unsupported_request_option' and bool(set(getattr(failure,'safe_context',{}).get('rejected_fields',[])) & {'json_schema','response_format'})) and job['capability'].get('output_mode','json_schema')=='json_schema':
+            approved=json.loads(db.execute('SELECT payload FROM qualification_plans WHERE id=?',(job['plan_id'],)).fetchone()[0])
+            if approved.get('allow_retries') is False:
+                db.execute("UPDATE qualification_jobs SET status='failed',attempts=attempts+?,attempt_id=?,lease=0,error=? WHERE id=?",(int(bool(attempt_id)),attempt_id,failure.state,job['id']))
+                db.execute("UPDATE qualification_jobs SET status='skipped',error='Approved no-retry plan stopped after provider failure' WHERE plan_id=? AND provider=? AND status IN ('pending','retry')",(job['plan_id'],job['provider']))
+                db.execute("UPDATE qualification_providers SET stage='blocked',reason=?,due=? WHERE plan_id=? AND provider=?",(failure.state,time.time()+max(0,getattr(failure,'retry_after',None) or 0),job['plan_id'],job['provider']))
+                return
+
+            if job['provider'] in ('groq','openrouter','cerebras','mistral') and (failure.http_status==400 or failure.http_status==200 and failure.code==400 and getattr(failure,'safe_context',{}).get('response_envelope')=='http_200_error') and (getattr(failure,'safe_context',{}).get('code')=='json_validate_failed' or getattr(failure,'safe_context',{}).get('reason_class')=='schema_compatibility' or getattr(failure,'safe_context',{}).get('reason_class')=='unsupported_request_option' and bool(set(getattr(failure,'safe_context',{}).get('rejected_fields',[])) & {'json_schema','response_format'})) and job['capability'].get('output_mode','json_schema')=='json_schema':
                 cap=dict(job['capability'],output_mode='json_object')
                 db.execute("UPDATE qualification_jobs SET status='retry',capability=?,attempts=attempts+?,attempt_id=?,lease=0,due=?,error='native_schema_rejected_json_mode_recovery' WHERE id=?",(json.dumps(cap),int(bool(attempt_id)),attempt_id,time.time()+60,job['id']))
                 db.execute("UPDATE qualification_jobs SET capability=? WHERE plan_id=? AND provider=? AND candidate=? AND status IN ('pending','retry')",(json.dumps(cap),job['plan_id'],job['provider'],job['candidate']))
@@ -257,11 +275,21 @@ class SQLiteQualificationStore:
                 db.execute('UPDATE qualification_providers SET due=?,stage=?,reason=? WHERE plan_id=? AND provider=?',(0 if not retry and failure.state in ('provider_unavailable','network_unavailable') else due,'testing' if retry or failure.state in ('provider_unavailable','network_unavailable') else 'blocked',failure.state,job['plan_id'],job['provider']))
                 if not retry and failure.state in ('provider_unavailable','network_unavailable'):
                     db.execute("UPDATE qualification_jobs SET status='skipped',error=? WHERE plan_id=? AND provider=? AND candidate=? AND status IN ('pending','retry')",(failure.state,job['plan_id'],job['provider'],job['candidate']))
+            elif (job['provider']=='openrouter' and failure.state=='malformed_output'
+                  and getattr(failure,'safe_context',{}).get('finish_reason')=='length'):
+                # A bounded output failure in one language does not establish
+                # failure in another. Keep the same approved request/token caps.
+                languages={self.cases[i]['language'] for i in job['case_indexes']}
+                for pending in db.execute("SELECT id,case_indexes FROM qualification_jobs WHERE plan_id=? AND provider=? AND candidate=? AND status IN ('pending','retry')",(job['plan_id'],job['provider'],job['candidate'])).fetchall():
+                    if any(self.cases[i]['language'] in languages for i in json.loads(pending['case_indexes'])):
+                        db.execute("UPDATE qualification_jobs SET status='skipped',error='language_output_limit' WHERE id=?",(pending['id'],))
+                db.execute("UPDATE hybrid_health SET until=0 WHERE provider=? AND model=? AND last_error='malformed_output' AND disabled=0",(job['provider'],job['model']))
+                db.execute("UPDATE qualification_providers SET reason='Output bound exceeded for one language; testing remaining languages',due=0 WHERE plan_id=? AND provider=?",(job['plan_id'],job['provider']))
             else:
                 db.execute("UPDATE qualification_jobs SET status='skipped',error=? WHERE plan_id=? AND provider=? AND candidate=? AND status IN ('pending','retry')",(failure.state,job['plan_id'],job['provider'],job['candidate']))
     def refresh_task_capabilities(self):
         """Evaluate independent tasks from stored real outputs; no new inference or consent."""
-        version='independent-routine-capabilities-v1'
+        version='independent-routine-capabilities-v2-scoped-taxonomy'
         activated=[]
         with self.hybrid.connect() as db:
             certificates=db.execute('SELECT c.*,p.payload plan FROM qualification_certificates c JOIN qualification_plans p ON p.id=c.plan_id ORDER BY c.created_at').fetchall()
@@ -279,10 +307,50 @@ class SQLiteQualificationStore:
             with self.hybrid.connect() as db:db.execute("INSERT INTO hybrid_events(event,provider,model,detail) VALUES('task_capabilities_evaluated',?,?,?)",(certificate['provider'],certificate['model'],json.dumps(dict(plan=certificate['plan_id'],version=version,category=summary['category_quality'],tasks=summary['task_quality']))))
             if not summary['quality_qualified']:continue
             cap=replace(ModelCapability(**json.loads(jobs[-1]['capability'])),generation=True,structured=True,validated=True,quality=summary['category_quality'],workflow_quality=summary['workflow_quality'],task_quality={lang:dict(v,taxonomy=0) for lang,v in summary['task_quality'].items()},evaluation_version=version,latency=summary['mean_seconds'] or 60)
+            cap=self.taxonomy_proofs(cap)
             self.hybrid.register(cap,time.time()+7*86400)
             self.hybrid.record_model_check('personal',cap,dict(passed=True,source=version,original_contract=old.get('contract')),certificate['plan_id'])
             activated.append(dict(provider=cap.provider,model=cap.model,quality=cap.quality))
         return activated
+
+    def taxonomy_proofs(self,cap):
+        from email_agent.application.provider_qualification import qualification_contract
+        tasks={lang:dict(values) for lang,values in cap.task_quality.items()}
+        with self.hybrid.connect() as db:
+            records=db.execute("SELECT result FROM hybrid_evaluations WHERE provider=? AND model=? AND json_extract(result,'$.kind')='scoped_taxonomy_proof'",(cap.provider,cap.model)).fetchall()
+        for record in records:
+            proof=json.loads(record[0]);lang=proof.get('language')
+            if proof.get('passed') is True and proof.get('contract')==qualification_contract(self.cases) and proof.get('credential_revision')==self.hybrid.credential_revision(cap.provider) and proof.get('model_fingerprint')==cap.fingerprint and cap.quality.get(lang,0)>=.9:
+                verified=tasks.setdefault(lang,{})
+                if proof.get('scope')=='proposal_only':
+                    verified['grouping']=1.0;verified['section_proposal']=1.0
+                    verified['publication_plan']=0.0
+                else:verified['taxonomy']=1.0
+        # Startup reactivation must retain independently verified task roles.
+        # Each proof is still checked against live credentials, fingerprint,
+        # contract and expiry; a primary certificate cannot grant this role.
+        with self.hybrid.connect() as db:
+            languages={json.loads(r[0]).get("language") for r in db.execute(
+                "SELECT result FROM hybrid_evaluations WHERE provider=? AND model=? AND json_extract(result,'$.scope')='collection_sections'",
+                (cap.provider,cap.model))}
+        for lang in languages:
+            if lang and cap.quality.get(lang,0)>=.9 and self.hybrid.collection_qualified(cap,(lang,)):
+                tasks.setdefault(lang,{})["collection_sections"]=1.0
+        with self.hybrid.connect() as db:
+            fit_languages={json.loads(r[0]).get("language") for r in db.execute(
+                "SELECT result FROM hybrid_evaluations WHERE provider=? AND model=? AND json_extract(result,'$.scope')='semantic_fit'",
+                (cap.provider,cap.model))}
+        for lang in fit_languages:
+            if lang and self.hybrid.semantic_fit_qualified(cap,(lang,)):
+                tasks.setdefault(lang,{})["semantic_fit"]=1.0
+        with self.hybrid.connect() as db:
+            scope_languages={json.loads(r[0]).get("language") for r in db.execute(
+                "SELECT result FROM hybrid_evaluations WHERE provider=? AND model=? AND json_extract(result,'$.scope')='semantic_scope'",
+                (cap.provider,cap.model))}
+        for lang in scope_languages:
+            if lang and self.hybrid.semantic_scope_qualified(cap,(lang,)):
+                tasks.setdefault(lang,{})["semantic_scope"]=1.0
+        return replace(cap,task_quality=tasks)
 
     def certify(self,plan,job):
         with self.hybrid.connect() as db:
@@ -297,8 +365,15 @@ class SQLiteQualificationStore:
         with self.hybrid.connect() as db:db.execute('INSERT OR REPLACE INTO qualification_certificates VALUES(?,?,?,?,?)',(plan['id'],job['provider'],job['model'],json.dumps(summary),time.time()))
         if summary['quality_qualified']:
             cap=replace(ModelCapability(**job['capability']),generation=True,structured=True,validated=True,quality=summary['category_quality'],workflow_quality=summary['workflow_quality'],task_quality=summary['task_quality'],evaluation_version=plan['contract'],latency=summary['mean_seconds'] or 60)
+            cap=self.taxonomy_proofs(cap)
             self.hybrid.register(cap,time.time()+7*86400)
             self.hybrid.record_model_check('personal',cap,dict(passed=True,source='gold_multilingual_qualification',contract=plan['contract']),plan['id'])
+            activation=plan.get('activation_after_pass') or {}
+            if summary.get('completed') is True and cap.provider=='cloudflare' and activation.get('account')=='personal' and activation.get('provider')=='cloudflare' and activation.get('model')==cap.model and activation.get('reference') and activation.get('credential_revision')==self.hybrid.credential_revision('cloudflare') and self.hybrid.cloudflare_free_verified():
+                self.hybrid.authorize_standing('personal',['cloudflare'],activation['reference'])
+                if self.hybrid.shared_quota:self.hybrid.shared_quota.authorize_free_automation(['cloudflare'],activation['reference'])
+                self.hybrid.configure('cloudflare',True)
+
             with self.hybrid.connect() as db:db.execute("UPDATE hybrid_tasks SET status='waiting_cloud',due=0,reason='New qualified model available' WHERE status='blocked' AND reason IN ('Complete content cannot fit any available model context; not truncated','No qualified model') AND EXISTS(SELECT 1 FROM hybrid_standing_access a WHERE a.account_id=hybrid_tasks.account_id AND a.provider=? AND a.enabled=1)",(cap.provider,))
         with self.hybrid.connect() as db:
             coverage={lang for v in db.execute('SELECT payload FROM qualification_certificates WHERE plan_id=? AND provider=?',(plan['id'],job['provider'])) for lang,values in json.loads(v[0])['languages'].items() if values['qualified']}

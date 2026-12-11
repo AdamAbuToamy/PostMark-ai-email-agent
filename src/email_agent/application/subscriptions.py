@@ -5,11 +5,23 @@ import re
 import time
 from email import policy
 from email.parser import HeaderParser
+from email.headerregistry import HeaderRegistry
+from functools import lru_cache
 from email.utils import parseaddr
 from urllib.parse import urlsplit
 from typing import Protocol
 from email_agent.domain.message import EmailMessage
 from email_agent.application.classify_messages import decide
+
+
+class _BoundedHeaderRegistry(HeaderRegistry):
+    """Reuse parser types, not private header values, across local scans."""
+    @lru_cache(maxsize=64)
+    def __getitem__(self, name):
+        return super().__getitem__(name)
+
+
+_HEADER_POLICY = policy.default.clone(header_factory=_BoundedHeaderRegistry())
 
 
 def normalized_headers(headers):
@@ -18,9 +30,10 @@ def normalized_headers(headers):
         if not isinstance(value,str): continue
         value=re.sub(r"\r?\n[ \t]+"," ",value).strip()
         if "\n" in value or "\r" in value: continue
-        parsed=HeaderParser(policy=policy.default).parsestr(name+": "+value+"\n\n")
-        if not parsed.defects and parsed.get(name) is not None:
-            result[name.lower()]=str(parsed[name])
+        parsed=HeaderParser(policy=_HEADER_POLICY).parsestr(name+": "+value+"\n\n")
+        header = parsed.get(name)
+        if not parsed.defects and header is not None:
+            result[name.lower()]=str(header)
     return result
 
 

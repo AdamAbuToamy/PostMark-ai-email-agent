@@ -13,6 +13,7 @@ class CleanupSettings(BaseModel):
     mode: Literal["review","automatic"]
     exclusions: list[str]=Field(default_factory=list,max_length=50)
     approved: StrictBool=False
+    include_existing: StrictBool=False
     expected_revision: str=Field(max_length=64)
 
 
@@ -44,7 +45,10 @@ def register_cleanup_routes(app,messages,root,gmail,actions,service=None):
     @app.post("/api/cleanup/{account}")
     def configure(account:str,payload:CleanupSettings,request:Request):
         authorize_local_change(request)
-        return execute(account,service.configure,payload.enabled,payload.mode,payload.exclusions,payload.approved,payload.expected_revision)
+        from email_agent.infrastructure.server_safety import server_mode
+        if server_mode() and payload.enabled and payload.mode=='automatic':
+            raise HTTPException(403,'Server deployment requires individual approved mail actions')
+        return execute(account,service.configure,payload.enabled,payload.mode,payload.exclusions,payload.approved,payload.expected_revision,payload.include_existing)
 
     @app.post("/api/cleanup/{account}/protect")
     def protect(account:str,payload:CleanupMessage,request:Request):

@@ -4,7 +4,32 @@ import json
 import sqlite3
 import time
 import uuid
+import os
+import threading
 from pathlib import Path
+
+_OWNER_SESSION=uuid.uuid4().hex
+_ACTIVE_OWNERS=set()
+_OWNER_LOCK=threading.Lock()
+
+
+def _process_exists(pid):
+    if os.name!='nt':
+        try:os.kill(pid,0)
+        except ProcessLookupError:return False
+        except PermissionError:return True
+        return True
+    try:import psutil
+    except ImportError:return None
+    return psutil.pid_exists(pid)
+
+
+def _owner_active(owner):
+    if owner.startswith(f'{os.getpid()}:{_OWNER_SESSION}:'):
+        with _OWNER_LOCK:return owner in _ACTIVE_OWNERS
+    parts=owner.split(':')
+    if len(parts)!=3 or not parts[0].isdigit():return None  # Legacy leases retain their deadline.
+    return _process_exists(int(parts[0]))
 
 
 class SQLiteCleanupStore:
@@ -18,6 +43,15 @@ class SQLiteCleanupStore:
             db.execute("CREATE TABLE IF NOT EXISTS cleanup_runs(account_id TEXT PRIMARY KEY,owner TEXT NOT NULL,expires REAL NOT NULL)")
             db.execute("CREATE INDEX IF NOT EXISTS cleanup_pending ON cleanup_items(account_id,status)")
             db.execute("INSERT OR IGNORE INTO cleanup_schema_versions VALUES (1)")
+            if 'include_existing' not in {r[1] for r in db.execute('PRAGMA table_info(cleanup_policy)')}:
+                db.execute('ALTER TABLE cleanup_policy ADD COLUMN include_existing INTEGER NOT NULL DEFAULT 0')
+            db.execute('INSERT OR IGNORE INTO cleanup_schema_versions VALUES (2)')
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='semantic_frames'").fetchone():
+                db.execute("""CREATE INDEX IF NOT EXISTS cleanup_retention_candidates
+                    ON semantic_frames(account_id,json_extract(payload,'$.retention.verified_at'))
+                    WHERE json_extract(payload,'$.retention.action')='trash'
+                    AND json_extract(payload,'$.retention.confidence')>=0.98""")
+
 
         from email_agent.infrastructure.database.mail_store import SQLiteMailStore
         self.management=SQLiteMailStore(self.path,self.events_path)
@@ -53,7 +87,7 @@ class SQLiteCleanupStore:
             db.execute("INSERT INTO cleanup_items(account_id,message_id,revision,status) VALUES(?,?,?,'queued') ON CONFLICT(account_id,message_id) DO UPDATE SET revision=excluded.revision,status='queued',updated_at=CURRENT_TIMESTAMP WHERE cleanup_items.status='skipped'",(account,id,revision))
             db.execute("INSERT INTO cleanup_audit(account_id,message_id,event,detail) VALUES(?,?,'evidence_requeued',?)",(account,id,json.dumps({'reason':'New complete advertising evidence','revision':revision})))
             return True
-    def keep_message(self,account,id):return self.management.keep_message(account,id)
+    def keep_message(self,account,id,*,learn=True):return self.management.keep_message(account,id,learn=learn)
 
     def connect(self):return sqlite3.connect(self.path,timeout=30)
 
@@ -61,8 +95,8 @@ class SQLiteCleanupStore:
         with closing(self.connect()) as db:
             db.row_factory=sqlite3.Row
             row=db.execute("SELECT * FROM cleanup_policy WHERE account_id=?",(account,)).fetchone()
-        if row is None:return {"enabled":False,"mode":"review","exclusions":[],"revision":"","watermark":0,"enabled_at_ms":0,"approved_at":None,"paused_reason":None}
-        value=dict(row);value["enabled"]=bool(value["enabled"]);value["exclusions"]=json.loads(value["exclusions"]);return value
+        if row is None:return {"enabled":False,"mode":"review","exclusions":[],"revision":"","watermark":0,"enabled_at_ms":0,"approved_at":None,"paused_reason":None,"include_existing":False}
+        value=dict(row);value["enabled"]=bool(value["enabled"]);value["include_existing"]=bool(value["include_existing"]);value["exclusions"]=json.loads(value["exclusions"]);return value
 
     def events(self,account,after=None):
         if not self.events_path.exists():return 0 if after is None else []
@@ -71,7 +105,7 @@ class SQLiteCleanupStore:
             if after is None:return db.execute("SELECT COALESCE(MAX(rowid),0) FROM inbox_events WHERE account_id=?",(account,)).fetchone()[0]
             return db.execute("SELECT rowid,message_id FROM inbox_events WHERE account_id=? AND rowid>? ORDER BY rowid LIMIT 100",(account,after)).fetchall()
 
-    def configure(self,account,enabled,mode,exclusions,approved,expected_revision=None):
+    def configure(self,account,enabled,mode,exclusions,approved,expected_revision=None,include_existing=False):
         watermark=self.events(account)
         with closing(self.connect()) as db,db:
             db.execute("BEGIN IMMEDIATE")
@@ -80,8 +114,8 @@ class SQLiteCleanupStore:
             db.execute("INSERT INTO cleanup_audit(account_id,message_id,event,detail) SELECT account_id,message_id,'cancelled',json_object('reason','Policy changed before execution') FROM cleanup_items WHERE account_id=? AND status='queued'",(account,))
             db.execute("UPDATE cleanup_items SET status='cancelled',detail=json_set(detail,'$.reason','Policy changed before execution'),updated_at=CURRENT_TIMESTAMP WHERE account_id=? AND status='queued'",(account,))
             revision=uuid.uuid4().hex
-            db.execute("INSERT INTO cleanup_policy VALUES (?,?,?,?,?,?,?,?,NULL) ON CONFLICT(account_id) DO UPDATE SET enabled=excluded.enabled,mode=excluded.mode,exclusions=excluded.exclusions,revision=excluded.revision,watermark=excluded.watermark,enabled_at_ms=excluded.enabled_at_ms,approved_at=excluded.approved_at,paused_reason=NULL",(account,int(enabled),mode,json.dumps(exclusions),revision,watermark,int(time.time()*1000),time.time() if enabled and mode=="automatic" and approved else None))
-            db.execute("INSERT INTO cleanup_audit(account_id,event,detail) VALUES (?,'policy_changed',?)",(account,json.dumps({"enabled":enabled,"mode":mode,"revision":revision,"exclusions":exclusions,"approved":approved})))
+            db.execute("INSERT INTO cleanup_policy(account_id,enabled,mode,exclusions,revision,watermark,enabled_at_ms,approved_at,paused_reason,include_existing) VALUES (?,?,?,?,?,?,?,?,NULL,?) ON CONFLICT(account_id) DO UPDATE SET enabled=excluded.enabled,mode=excluded.mode,exclusions=excluded.exclusions,revision=excluded.revision,watermark=excluded.watermark,enabled_at_ms=excluded.enabled_at_ms,approved_at=excluded.approved_at,paused_reason=NULL,include_existing=excluded.include_existing",(account,int(enabled),mode,json.dumps(exclusions),revision,watermark,int(time.time()*1000),time.time() if enabled and mode=="automatic" and approved else None,int(include_existing)))
+            db.execute("INSERT INTO cleanup_audit(account_id,event,detail) VALUES (?,'policy_changed',?)",(account,json.dumps({"enabled":enabled,"mode":mode,"revision":revision,"exclusions":exclusions,"approved":approved,"include_existing":include_existing})))
 
     def add_exclusion(self,account,address):
         with closing(self.connect()) as db,db:
@@ -96,20 +130,64 @@ class SQLiteCleanupStore:
             db.execute("INSERT INTO cleanup_audit(account_id,event,detail) VALUES (?,'sender_protected',?)",(account,json.dumps({"sender":address})))
 
     def ingest(self,account):
+        from email_agent.application.promotional_cleanup import RETENTION_GUARD_VERSION
         policy=self.policy(account)
         if not policy["enabled"]:return
         events=self.events(account,policy["watermark"])
         with closing(self.connect()) as db,db:
+            # Queue discovery is local and retryable. Bound its SQL work before
+            # any Gmail mutation; cancellation rolls back the whole checkpoint.
+            deadline=time.monotonic()+5
+            db.execute('PRAGMA busy_timeout=1000')
+            db.set_progress_handler(lambda: int(time.monotonic()>=deadline),10000)
             db.execute("BEGIN IMMEDIATE")
             if not db.execute("SELECT 1 FROM cleanup_policy WHERE account_id=? AND enabled=1 AND revision=? AND watermark=?",(account,policy["revision"],policy["watermark"])).fetchone():return
             for _,id in events:
                 db.execute("INSERT OR IGNORE INTO cleanup_items(account_id,message_id,revision,status) VALUES (?,?,?,'queued')",(account,id,policy["revision"]))
             if events:db.execute("UPDATE cleanup_policy SET watermark=? WHERE account_id=?",(events[-1][0],account))
+            if policy.get('include_existing') and db.execute("SELECT 1 FROM sqlite_master WHERE name='semantic_frames'").fetchone():
+                db.execute("""INSERT OR IGNORE INTO cleanup_items(account_id,message_id,revision,status,detail)
+                  SELECT f.account_id,f.message_id,?,'queued',json_object('queued_evidence_at',json(printf('%!.17g',json_extract(f.payload,'$.retention.verified_at'))),'queued_frame_at',? || ':' || printf('%!.17g',json_extract(f.payload,'$.retention.verified_at'))) FROM semantic_frames f JOIN messages m USING(account_id,message_id)
+                  WHERE f.account_id=? AND json_extract(f.payload,'$.retention.action')='trash'
+                  AND json_extract(f.payload,'$.retention.confidence')>=0.98
+                  AND json_extract(f.payload,'$.retention.verified_at')>=?
+                  AND EXISTS(SELECT 1 FROM json_each(m.label_ids) WHERE value='INBOX')
+                  AND NOT EXISTS(SELECT 1 FROM cleanup_items i WHERE i.account_id=f.account_id AND i.message_id=f.message_id AND (i.status!='skipped' OR COALESCE(json_extract(i.detail,'$.retention_frame_at'),'')=? || ':' || printf('%!.17g',json_extract(f.payload,'$.retention.verified_at')))) LIMIT 10
+                  ON CONFLICT(account_id,message_id) DO UPDATE SET revision=excluded.revision,status='queued',detail=json_patch(cleanup_items.detail,excluded.detail),updated_at=CURRENT_TIMESTAMP WHERE cleanup_items.status='skipped'""",(policy['revision'],RETENTION_GUARD_VERSION,account,time.time()-86400,RETENTION_GUARD_VERSION))
+
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='inbox_retention_reviews'").fetchone():
+                # Recover verified independent reviews after renewed authorization
+                # or a policy revision; never replay a write of uncertain outcome.
+                db.execute("""INSERT INTO cleanup_items(account_id,message_id,revision,status,detail)
+                    SELECT r.account_id,r.message_id,?,'queued',json_object('queued_evidence_at',json(printf('%!.17g',r.updated_at)),'queued_review_at',? || ':' || printf('%!.17g',r.updated_at)) FROM inbox_retention_reviews r
+                    JOIN messages m USING(account_id,message_id) JOIN message_content_state c USING(account_id,message_id)
+                    LEFT JOIN message_list_headers h USING(account_id,message_id)
+                    LEFT JOIN cleanup_items i USING(account_id,message_id)
+                    WHERE r.account_id=? AND json_extract(r.result,'$.action')='trash'
+                    AND json_extract(r.result,'$.confidence')>=0.98 AND r.updated_at>=?
+                    AND c.status='complete' AND r.content_digest=c.digest AND r.subject=m.subject AND r.sender=m.sender
+                    AND r.headers=COALESCE(h.headers,'{}') AND r.labels=m.label_ids
+                    AND r.feedback_revision=COALESCE((SELECT MAX(id) FROM retention_feedback WHERE account_id=r.account_id),0)
+                    AND EXISTS(SELECT 1 FROM json_each(m.label_ids) WHERE value='INBOX')
+                    AND (? OR m.internal_date_ms>?)
+                    AND (i.message_id IS NULL OR
+                        (i.status IN ('skipped','cancelled','review') AND (i.revision!=? OR COALESCE(json_extract(i.detail,'$.retention_review_at'),'')!=? || ':' || printf('%!.17g',r.updated_at))) OR
+                        (i.status='failed' AND json_extract(i.detail,'$.reason')='Gmail authorization required before any mutation'))
+                    LIMIT 10
+                    ON CONFLICT(account_id,message_id) DO UPDATE SET revision=excluded.revision,status='queued',detail=json_patch(cleanup_items.detail,excluded.detail),updated_at=CURRENT_TIMESTAMP
+                    WHERE cleanup_items.status IN ('skipped','cancelled','review','failed')""",
+                    (policy['revision'],RETENTION_GUARD_VERSION,account,time.time()-86400,int(policy.get('include_existing',False)),policy['enabled_at_ms'],policy['revision'],RETENTION_GUARD_VERSION))
+
+    def has_unresolved(self,account):
+        with closing(self.connect()) as db:
+            return bool(db.execute("SELECT 1 FROM cleanup_items WHERE account_id=? AND status IN ('running','uncertain') LIMIT 1",(account,)).fetchone())
 
     def pending(self,account,limit):
         with closing(self.connect()) as db:
             db.row_factory=sqlite3.Row
-            rows=db.execute("SELECT i.* FROM cleanup_items i JOIN cleanup_policy p ON p.account_id=i.account_id WHERE i.account_id=? AND (i.revision=p.revision OR i.status IN ('running','uncertain')) AND i.status IN ('queued','running','uncertain') ORDER BY CASE WHEN i.status='queued' THEN 1 ELSE 0 END,i.rowid LIMIT ?",(account,limit)).fetchall()
+            # Reconsidered early rows must not repeatedly displace older queued
+            # work. Interrupted writes still take precedence for reconciliation.
+            rows=db.execute("SELECT i.* FROM cleanup_items i JOIN cleanup_policy p ON p.account_id=i.account_id WHERE i.account_id=? AND (i.revision=p.revision OR i.status IN ('running','uncertain')) AND i.status IN ('queued','running','uncertain') AND COALESCE(json_extract(i.detail,'$.retry_at'),0)<=CAST(strftime('%s','now') AS REAL) ORDER BY CASE WHEN i.status='queued' THEN 1 ELSE 0 END,i.updated_at,i.rowid LIMIT ?",(account,limit)).fetchall()
         return [{**dict(r),"detail":json.loads(r["detail"])} for r in rows]
 
     def claim(self,account,id,revision,detail):
@@ -131,17 +209,42 @@ class SQLiteCleanupStore:
             db.execute("UPDATE cleanup_policy SET enabled=0,paused_reason=? WHERE account_id=?",(reason,account))
             db.execute("INSERT INTO cleanup_audit(account_id,event,detail) VALUES (?,'paused',?)",(account,json.dumps({"reason":reason})))
 
-    def acquire(self,account):
-        owner=uuid.uuid4().hex
+    def resume_verified(self,account,revision):
         with closing(self.connect()) as db,db:
-            db.execute("BEGIN IMMEDIATE")
-            row=db.execute("SELECT expires FROM cleanup_runs WHERE account_id=?",(account,)).fetchone()
-            if row and row[0]>time.time():return None
-            db.execute("INSERT INTO cleanup_runs VALUES (?,?,?) ON CONFLICT(account_id) DO UPDATE SET owner=excluded.owner,expires=excluded.expires",(account,owner,time.time()+900))
-        return owner
+            db.execute('BEGIN IMMEDIATE')
+            changed=db.execute("""UPDATE cleanup_policy SET enabled=1,paused_reason=NULL
+                WHERE account_id=? AND revision=? AND enabled=0 AND mode='automatic' AND approved_at IS NOT NULL
+                AND paused_reason IN ('Gmail cleanup paused; review permissions and recent actions','Review the interrupted operation before enabling future cleanup')
+                AND NOT EXISTS(SELECT 1 FROM cleanup_items WHERE account_id=? AND status IN ('running','uncertain'))""",(account,revision,account)).rowcount
+            if changed:db.execute("INSERT INTO cleanup_audit(account_id,event,detail) VALUES(?,'verified_resume',?)",(account,json.dumps(dict(revision=revision,reason='Read-only Gmail verification completed; original approved policy unchanged'))))
+            return bool(changed)
+
+    def acquire(self,account):
+        owner=f'{os.getpid()}:{_OWNER_SESSION}:{uuid.uuid4().hex}';acquired=False
+        with _OWNER_LOCK:_ACTIVE_OWNERS.add(owner)
+        try:
+            with closing(self.connect()) as db,db:
+                db.execute("BEGIN IMMEDIATE")
+                row=db.execute("SELECT owner,expires FROM cleanup_runs WHERE account_id=?",(account,)).fetchone()
+                if row:
+                    active=_owner_active(row[0])
+                    if active is True or (active is None and row[1]>time.time()):return None
+                    if active is False and row[1]>time.time():
+                        db.execute("INSERT INTO cleanup_audit(account_id,event,detail) VALUES(?,'lease_recovered',?)",(account,json.dumps({'reason':'Prior cleanup owner has ended; pending writes require read-only reconciliation'})))
+                db.execute("INSERT INTO cleanup_runs VALUES (?,?,?) ON CONFLICT(account_id) DO UPDATE SET owner=excluded.owner,expires=excluded.expires",(account,owner,time.time()+900))
+            acquired=True
+            return owner
+        finally:
+            if not acquired:
+                with _OWNER_LOCK:_ACTIVE_OWNERS.discard(owner)
 
     def release(self,account,owner):
-        with closing(self.connect()) as db,db:db.execute("DELETE FROM cleanup_runs WHERE account_id=? AND owner=?",(account,owner))
+        try:
+            with closing(self.connect()) as db,db:db.execute("DELETE FROM cleanup_runs WHERE account_id=? AND owner=?",(account,owner))
+        finally:
+            # A failed release must not look like live Gmail work for 15 minutes.
+            # Recovery never changes the message/write outcome itself.
+            with _OWNER_LOCK:_ACTIVE_OWNERS.discard(owner)
 
     def item(self,account,id):
         with closing(self.connect()) as db:

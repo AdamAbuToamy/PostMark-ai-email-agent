@@ -6,8 +6,9 @@ import time
 from email_agent.domain.search_text import normalize_search_text
 
 class SQLiteBulkMailStore:
-    def __init__(self,path,actions):
+    def __init__(self,path,actions,category_scope=lambda account,category:[category]):
         self.path,self.actions=path,actions
+        self.category_scope=category_scope
         with self.connect() as db:
             db.executescript('''
             CREATE TABLE IF NOT EXISTS bulk_mail_runs(action_id TEXT PRIMARY KEY,approved INTEGER NOT NULL DEFAULT 0,lease REAL NOT NULL DEFAULT 0,due REAL NOT NULL DEFAULT 0);
@@ -25,10 +26,10 @@ class SQLiteBulkMailStore:
             query='''SELECT m.message_id FROM messages m LEFT JOIN message_category_assignments a USING(account_id,message_id)
             LEFT JOIN local_message_state s USING(account_id,message_id) LEFT JOIN message_search_content b USING(account_id,message_id)
             WHERE m.account_id=? AND NOT EXISTS(SELECT 1 FROM permanent_mail_tombstones t WHERE t.account_id=m.account_id AND t.message_id=m.message_id)
-            AND (?='' OR instr(fold(m.subject),fold(?)) OR instr(fold(m.sender),fold(?)) OR instr(fold(COALESCE(b.body_text,'')),fold(?)))
-            AND (? IS NULL OR a.category_id=?) AND (?='all' OR COALESCE(s.state,'new')=?)'''
+            AND (?='' OR instr(fold(m.subject),fold(?)) OR instr(fold(m.sender),fold(?)) OR (?=1 AND instr(fold(COALESCE(b.body_text,'')),fold(?))))
+            AND (? IS NULL OR a.category_id IN (SELECT value FROM json_each(?))) AND (?='all' OR COALESCE(s.state,'new')=?)'''
             search=scope.get('search','');category=scope.get('category');state=scope.get('state','all')
-            params=[account,search,search,search,search,category,category,state,state]
+            params=[account,search,search,search,int(scope['view']!='category'),search,category,json.dumps(self.category_scope(account,category)) if category else '[]',state,state]
             if scope['view']=='trash':query+=" AND m.labels_known=1 AND EXISTS(SELECT 1 FROM json_each(m.label_ids) WHERE value='TRASH')"
             elif scope['view']=='spam':query+=" AND m.labels_known=1 AND EXISTS(SELECT 1 FROM json_each(m.label_ids) WHERE value='SPAM')"
             else:query+=" AND NOT EXISTS(SELECT 1 FROM json_each(m.label_ids) WHERE value IN ('TRASH','SPAM'))"
@@ -37,6 +38,21 @@ class SQLiteBulkMailStore:
             cursor=db.execute(query+' ORDER BY m.message_id',params)
             while rows:=cursor.fetchmany(200):
                 yield from (dict(r) for r in rows)
+    def conflict(self,account,id,ignore_action=None):
+        """Unresolved writes block repetition; content-retention policy is separate."""
+        with self.connect() as db:
+            if db.execute("SELECT 1 FROM bulk_mail_items i JOIN action_previews p ON p.id=i.action_id WHERE p.account_id=? AND i.message_id=? AND i.action_id!=? AND i.state IN ('executing','uncertain') LIMIT 1",(account,id,ignore_action or '')).fetchone():
+                return 'Unresolved Gmail operation; verify its result before another action'
+            if db.execute("SELECT 1 FROM action_previews p,json_each(p.payload,'$.items') i WHERE p.account_id=? AND p.id!=? AND p.kind IN ('gmail:trash','gmail:restore') AND json_extract(i.value,'$.message_id')=? AND (p.status='running' OR EXISTS(SELECT 1 FROM json_each(p.result,'$.items') r WHERE json_extract(r.value,'$.status')='uncertain')) LIMIT 1",(account,ignore_action or '',id)).fetchone():
+                return 'Unresolved Gmail operation; verify its result before another action'
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='cleanup_items'").fetchone() and db.execute("SELECT 1 FROM cleanup_items WHERE account_id=? AND message_id=? AND status IN ('running','uncertain')",(account,id)).fetchone():
+                return 'Unresolved cleanup operation; verify its result before another action'
+        return None
+
+    def restore_ids(self,account,id):
+        self.get(account,id)
+        with self.connect() as db:return [r[0] for r in db.execute("SELECT i.message_id FROM bulk_mail_items i JOIN messages m ON m.message_id=i.message_id AND m.account_id=? WHERE i.action_id=? AND i.state='succeeded' AND m.labels_known=1 AND EXISTS(SELECT 1 FROM json_each(m.label_ids) WHERE value='TRASH') ORDER BY i.message_id",(account,id))]
+
     def frame(self,account,id):
         with self.connect() as db:
             r=db.execute('SELECT payload FROM semantic_frames WHERE account_id=? AND message_id=?',(account,id)).fetchone() if db.execute("SELECT 1 FROM sqlite_master WHERE name='semantic_frames'").fetchone() else None

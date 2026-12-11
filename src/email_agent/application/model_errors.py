@@ -40,6 +40,7 @@ def classify_error(exc):
     elif status==401 or status==403 or 'api_key_invalid' in detail.lower() or 'api key not valid' in detail.lower():kind="authentication_failed"
     elif status==404:kind="model_unavailable"
     elif status==400 and re.search(r'invalid.*model|model.*invalid',detail,re.I):kind="invalid_model"
+    elif status==402:kind="provider_budget_exhausted"
     elif status and status>=500:kind="provider_unavailable"
     elif status:kind="provider_request_rejected"
     else:kind="harness_error"

@@ -8,10 +8,12 @@ def routing_diagnostics(store,account,configured):
     with store.connect() as db:
         states={r['status']:r['n'] for r in db.execute('SELECT status,COUNT(*) n FROM hybrid_tasks WHERE account_id=? GROUP BY status',(account,))}
         unassigned=db.execute("SELECT COUNT(*) FROM hybrid_tasks WHERE account_id=? AND provider IS NULL AND status IN ('ready_local','waiting_cloud','failed','waiting_body','blocked')",(account,)).fetchone()[0]
-        pending=db.execute("SELECT status,reason,attempts,due,lease,COUNT(*) n FROM hybrid_tasks WHERE account_id=? AND status IN ('ready_local','waiting_cloud','failed','waiting_body','blocked','local_processing','cloud_processing') GROUP BY status,reason,attempts,due,lease",(account,)).fetchall()
+        pending=db.execute("SELECT t.status,t.reason,t.attempts,t.due,t.lease,r.reason_code,r.resume_at,COUNT(*) n FROM hybrid_tasks t LEFT JOIN hybrid_routing r USING(account_id,message_id) WHERE t.account_id=? AND t.status IN ('ready_local','waiting_cloud','failed','waiting_body','blocked','local_processing','cloud_processing') GROUP BY t.status,t.reason,t.attempts,t.due,t.lease,r.reason_code,r.resume_at",(account,)).fetchall()
         for task in pending:
             state,reason=task['status'],task['reason'] or ''
             cause='waiting_body' if state=='waiting_body' else 'processing' if state.endswith('_processing') and task['lease']>now else 'policy_or_unreadable' if state=='blocked' else 'recoverable_failure' if state=='failed' or state.endswith('_processing') or task['attempts']>=3 else 'rate_limit_cooldown' if 'rate-limit' in reason else 'retry_cooldown' if task['due']>now else 'ready_not_dispatched' if reason in ('Ready for eligible provider','Queued for evaluated local AI') else 'model_qualification_or_context' if reason=='Awaiting model qualification or context capacity' else 'account_consent' if reason=='Awaiting account consent' else 'budget_or_provider_capacity' if reason=='Awaiting authorized budget or provider capacity' else 'awaiting_eligibility_check'
+            if state not in ('blocked','waiting_body') and not state.endswith('_processing') and task['attempts']<3 and task['due']<=now and task['reason_code']:
+                cause='ready_not_dispatched' if task['reason_code']=='ready' else 'awaiting_readiness' if task['reason_code']=='provider_cooldown' and (not task['resume_at'] or task['resume_at']<=now) else task['reason_code']
             partition[cause]=partition.get(cause,0)+task['n']
 
         for name in PROVIDERS:

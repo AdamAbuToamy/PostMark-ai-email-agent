@@ -1,0 +1,33 @@
+name: Server container
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  synthetic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements-runtime.txt -c requirements-server.lock
+      - name: Server authentication, approvals, WAL recovery and credential safety
+        run: >-
+          PYTHONPATH=src:tests python -m unittest
+          test_server_security test_server_approval_flow test_server_backup test_server_oauth
+          test_gmail_reconnect test_credential_persistence test_promotional_cleanup
+          test_bulk_mail test_mail_recovery -q
+      - run: python3 scripts/server_init.py
+      - run: docker compose config --quiet
+      - run: docker compose build
+      - run: docker compose run --rm agent python scripts/server_demo.py
+      - run: docker compose up -d --wait --wait-timeout 240
+      - run: docker compose exec -T agent python scripts/server_smoke.py
+      - name: Preserve diagnostics
+        if: failure()
+        run: docker compose logs --tail 100 agent
+      - run: docker compose down
+        if: always()

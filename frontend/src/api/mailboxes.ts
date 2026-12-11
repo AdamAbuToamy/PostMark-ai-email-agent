@@ -1,9 +1,11 @@
+import { mailboxCacheGeneration, saveMailboxSnapshot, invalidateMailboxSnapshots } from './mailboxCache'
+import { readJson } from './safeRead'
 import { chatSessionHeaders } from './chatSession'
 import type { AccountId } from './emails'
 
 export interface Counts { new: number; done: number; all: number }
-export interface Category { id: string; name: string; icon_key: string; source: string; counts?: Counts }
-export interface MailboxMessage {
+export interface Category { review_inbox?:boolean; id: string; name: string; icon_key: string; source: string; kind?:string; parent_id?:string|null; publication_state?:string; counts?: Counts }
+export interface MailboxMessage { facets?:{pickup_code?:string;document_type:string;outcome:string;topic:string;payment_status:string};facet_labels?:Record<string,string>;
   processing?:{status:string;reason:string;provider?:string;model?:string}
   account_id: AccountId
   message_id: string
@@ -20,7 +22,7 @@ export interface MailboxMessage {
   order_notice: string | null
   gmail_location?: string | null
 }
-export interface MailboxResult { processing?:{scope:string;total:number;counts:Record<string,number>;moved_24h:number;last_activity:string|null}; discovery?:{source:string;truncated:boolean;analyzed:number}; sections?:{id:string;name:string;count:number;reason?:string}[]; items: MailboxMessage[]; counts: Counts; total: number; next_offset: number | null }
+export interface MailboxResult { document_counts?:{id:string;name:string;count:number}[];topic_counts?:{id:string;name:string;count:number}[]; workflow_counts?:{id:string;count:number}[];status_counts?:{id:string;count:number}[]; navigation_path?:{id:string;name:string}[]; published_sections?:{id:string;name:string;icon_key:string;count:number;child_count?:number}[]; processing?:{scope:string;total:number;counts:Record<string,number>;moved_24h:number;last_activity:string|null}; discovery?:{source:string;truncated:boolean;analyzed:number}; sections?:{id:string;name:string;count:number;reason?:string}[]; items: MailboxMessage[]; counts: Counts; total: number; next_offset: number | null }
 export interface MessageDecision {
   category_id?: string
   local_state: 'new' | 'done'
@@ -31,24 +33,23 @@ export interface MessageDecision {
   label_ids?: string[] | null
 }
 
-export async function readLocal<T>(url: string, signal?: AbortSignal): Promise<T> {
-  const response = await fetch(url, { signal, headers:chatSessionHeaders() })
-  if (!response.ok) {
-    const details = await response.json().catch(() => null)
-    throw new Error(typeof details?.detail === 'string' ? details.detail : `Request failed (${response.status})`)
-  }
-  return response.json() as Promise<T>
+export async function readLocal<T>(url: string, signal?: AbortSignal, options?: { attemptMs: number }): Promise<T> {
+  const generation = mailboxCacheGeneration()
+  const value = await readJson<T>(url, {signal, headers:chatSessionHeaders(), ...options})
+  if (!signal?.aborted) saveMailboxSnapshot(url, value, generation)
+  return value
 }
 const messagePath = (account: AccountId, id: string) => `/api/local-messages/${account}/${encodeURIComponent(id)}`
 async function mutate<T>(url: string, payload: object): Promise<T> {
   const response = await fetch(url, {
-    method: 'PATCH', headers: { 'Content-Type': 'application/json', 'X-Email-Agent-Action': 'message-management' },
+    signal: AbortSignal.timeout(15000), method: 'PATCH', headers: { 'Content-Type': 'application/json', 'X-Email-Agent-Action': 'message-management' },
     body: JSON.stringify(payload),
   })
   if (!response.ok) {
     const details = await response.json().catch(() => null)
     throw new Error(typeof details?.detail === 'string' ? details.detail : `Unable to save (${response.status})`)
   }
+  invalidateMailboxSnapshots()
   return response.json() as Promise<T>
 }
 export const mailboxApi = {

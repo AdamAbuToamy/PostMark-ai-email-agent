@@ -1,0 +1,6 @@
+const phases:Record<string,string>={analyzing:'Reading and analyzing',validating:'Checking the response',saved:'Result saved',needs_evidence:'Response needs a validation recheck',waiting_context:'Waiting for collection review',interrupted:'Interrupted',refreshing:'Refreshing status'}
+const errors:Record<string,string>={provider_rate_limited:'Waiting for provider quota',provider_budget_exhausted:'Provider budget exhausted',provider_request_rejected:'Provider rejected the request settings',context_exceeded:'Request exceeds model capacity',network_unavailable:'Provider connection interrupted',provider_unavailable:'Provider temporarily unavailable',authentication_failed:'Provider authentication rejected',model_unavailable:'Model unavailable',model_access_denied:'Model access not permitted',invalid_model:'Model identifier rejected',malformed_output:'Response could not be validated',harness_error:'Internal request processing error',worker_interrupted:'Worker interrupted',no_eligible_model:'Waiting for an eligible model'}
+export function activityStatus(phase:string,errorCode:string|null):string {
+ if(phase==='failed')return errorCode&&errors[errorCode]||'Analysis could not finish'
+ return phases[phase]??'Waiting'
+}

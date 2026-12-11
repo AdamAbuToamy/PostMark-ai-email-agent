@@ -49,8 +49,11 @@ def register_mail_management_routes(app,messages,root,gmail,cleanup,actions):
     @app.get('/api/mail-management/{account}/progress')
     def progress(account:str):return execute(account,service.progress)
     @app.get('/api/mail-management/{account}/messages')
-    def listing(account:str,view:Literal['eligible','protected','history','trash','spam']='eligible',search:str=Query('',max_length=200),offset:int=Query(0,ge=0),limit:int=Query(50,ge=1,le=100)):
+    def listing(account:str,view:Literal['eligible','protected','needs_review','history','trash','spam']='eligible',search:str=Query('',max_length=200),offset:int=Query(0,ge=0),limit:int=Query(50,ge=1,le=100)):
         return execute(account,service.listing,view,search,offset,limit)
+    @app.get('/api/mail-management/{account}/movements')
+    def movements(account:str,direction:Literal['all','from_spam','from_trash','to_trash','pending']='all',search:str=Query('',max_length=200),offset:int=Query(0,ge=0),limit:int=Query(25,ge=1,le=100)):
+        return execute(account,service.movements,direction,search,offset,limit)
     @app.post('/api/mail-management/{account}/scan')
     def scan(account:str,payload:ScanRequest,request:Request):
         authorize_local_change(request)

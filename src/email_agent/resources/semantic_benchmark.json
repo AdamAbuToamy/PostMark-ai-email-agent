@@ -98,7 +98,7 @@
     "id": "github-security",
     "subject": "Security alert",
     "body": "A new login was detected on your account.",
-    "sender": "postmark-synthetic-2@github.com",
+    "sender": "notifications@github.com",
     "category": "security"
   },
   {

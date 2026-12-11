@@ -158,10 +158,15 @@ class CleanupTests(Base):
         self.cleanup.run('personal');self.assertEqual(self.status('new'),'uncertain');self.assertFalse(self.cleanup_store.policy('personal')['enabled'])
         self.cleanup.reconcile('personal','new');self.assertEqual(self.status('new'),'uncertain');self.assertEqual(provider.apply.call_count,1)
 
-    def test_read_failure_pauses_without_mutation(self):
+    def test_read_failure_queues_safe_delayed_retry_without_mutation(self):
         self.enable();self.ad('new');self.event('new');self.gateway('personal').labels.side_effect=TimeoutError()
-        self.cleanup.run('personal');self.assertEqual(self.status('new'),'failed');self.assertEqual(self.writes,[])
-        self.assertFalse(self.cleanup_store.policy('personal')['enabled'])
+        self.cleanup.run('personal');self.assertEqual(self.status('new'),'queued');self.assertEqual(self.writes,[])
+        self.assertTrue(self.cleanup_store.policy('personal')['enabled'])
+        self.assertEqual(self.cleanup_store.pending('personal',10),[])
+        self.gateway('personal').labels.side_effect=lambda id:self.labels[('personal',id)]
+        with closing(self.cleanup_store.connect()) as db,db:db.execute("UPDATE cleanup_items SET detail=json_set(detail,'$.retry_at',0) WHERE message_id='new'")
+        self.cleanup.run('personal');self.assertEqual(self.status('new'),'succeeded');self.assertEqual(len(self.writes),1)
+        self.cleanup.run('personal');self.assertEqual(len(self.writes),1)
 
     def test_bounded_workload_and_lease_prevent_parallel_jobs(self):
         self.enable()
@@ -260,3 +265,22 @@ class CleanupTests(Base):
             self.assertEqual(api.post(path+'/restore-preview',headers=self.headers,json={'message_id':'only-personal'}).status_code,200)
             self.assertFalse(api.get('/api/cleanup/university').json()['policy']['enabled'])
             self.assertEqual(self.writes,[('personal','trash','only-personal')])
+
+    def test_verified_readback_resumes_same_approved_policy_without_repeating_unknown_write(self):
+        self.enable();self.ad('new');self.event('new')
+        provider=self.gateway('personal')
+        def uncertain(operation,id,labels):
+            self.writes.append(('personal',operation,id));self.labels[('personal',id)]=('TRASH',);raise TimeoutError('Synthetic lost response')
+        provider.apply.side_effect=uncertain
+        self.cleanup.run('personal');self.assertEqual(self.status('new'),'uncertain');self.assertFalse(self.cleanup_store.policy('personal')['enabled'])
+        self.cleanup.reconcile_pending('personal')
+        self.assertEqual(self.status('new'),'succeeded');self.assertTrue(self.cleanup_store.policy('personal')['enabled']);self.assertEqual(len(self.writes),1)
+        self.cleanup.run('personal');self.assertEqual(len(self.writes),1)
+    def test_verification_never_reenables_a_policy_the_user_explicitly_disabled(self):
+        self.enable();self.ad('new');self.event('new')
+        provider=self.gateway('personal');provider.apply.side_effect=TimeoutError('Synthetic unknown outcome')
+        self.cleanup.run('personal');self.labels[('personal','new')]=('TRASH',)
+        policy=self.cleanup_store.policy('personal')
+        self.cleanup.configure('personal',False,'automatic',[],False,policy['revision'])
+        self.cleanup.reconcile_pending('personal')
+        self.assertEqual(self.status('new'),'succeeded');self.assertFalse(self.cleanup_store.policy('personal')['enabled'])

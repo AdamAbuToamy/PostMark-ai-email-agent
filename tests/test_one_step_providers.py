@@ -14,7 +14,7 @@ class OneStepProvidersTests(unittest.TestCase):
   self.cap=ModelCapability('groq','proven-model',32000,free=True,validated=True,structured=True,quality={'en':.95},fingerprint='same')
  def test_retired_providers_keep_secrets_but_cannot_enable_or_reserve(self):
   secrets=LocalSecretStore(Path(self.tmp.name)/'secrets')
-  for name in ('sambanova','cerebras','cloudflare','openai'):
+  for name in ('sambanova','cerebras','openai','openrouter','bytez'):
    secrets.put(name,'private-fixture-key');self.assertEqual(secrets.get(name),'private-fixture-key')
    self.assertNotIn(name,ACTIVE_PROVIDERS)
    with self.assertRaisesRegex(ValueError,'retired'):self.store.configure(name,True)

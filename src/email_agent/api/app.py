@@ -14,7 +14,8 @@ from email_agent.infrastructure.database.message_repository import (
 )
 
 
-PROJECT_ROOT = Path(os.environ.get("EMAIL_AGENT_PROJECT_ROOT", Path(__file__).resolve().parents[3]))
+from email_agent.infrastructure.runtime_paths import project_root
+PROJECT_ROOT = project_root()
 DATABASE_PATH = PROJECT_ROOT / "data" / "email_agent.db"
 
 ACCOUNTS = ("personal", "university")
@@ -56,6 +57,15 @@ def create_app(
         docs_url="/docs",
     )
 
+    @app.get('/health', include_in_schema=False)
+    async def server_health():
+        return {'status': 'ok'}
+
+    from email_agent.application.continuous_mail import MailboxAuthorizationRequired
+    @app.exception_handler(MailboxAuthorizationRequired)
+    async def mailbox_reconnect_required(request: Request, error: MailboxAuthorizationRequired):
+        return JSONResponse(status_code=401,content={'detail':'Reconnect Gmail to receive new mail','code':'gmail_reconnect_required'})
+
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]"] + (["testserver"] if injected_repository else []))
 
     @app.middleware("http")
@@ -75,6 +85,12 @@ def create_app(
             response.headers["Cache-Control"] = "no-store"
             response.headers["X-Content-Type-Options"] = "nosniff"
         return response
+
+    @app.get('/api/runtime/health')
+    async def runtime_health():
+        import time,platform
+        workers=getattr(app.state,'ai_worker_health',{})
+        return dict(status='ok',runtime=platform.system(),pid=os.getpid(),observed_at=time.time(),workers={name:dict(value) for name,value in workers.items()})
 
     @app.get("/api/health")
     def health():
@@ -106,6 +122,7 @@ def create_app(
         messages = repository.list_by_account(
             account_id=account_id,
             limit=limit,
+            include_trash=False,
         )
 
         return [
@@ -208,27 +225,46 @@ def create_app(
             token_path=PROJECT_ROOT / "tokens" / f"{account_id}.json",
         )
 
-        if gmail_gateway is not None:
-            client = gmail_gateway.client(account_id)
-        else:
-            credentials = authenticator.authenticate()
-            client = GmailClient(credentials)
-        reader = GmailContentReader(client)
+        def saved_text():
+            body = repository.complete_local_body(account_id,message_id)
+            if body is None:
+                return None
+            message = repository.get(account_id,message_id)
+            from datetime import datetime,timezone
+            date = datetime.fromtimestamp(message.internal_date_ms/1000,timezone.utc).isoformat() if message.internal_date_ms else ''
+            return dict(id=message_id,sender=message.sender,recipient='',cc='',subject=message.subject,
+                        date=date,body=body,html='',attachments=[],source='local_copy',gmail_reconnect_required=True)
 
         try:
+            if gmail_gateway is not None:
+                client = gmail_gateway.client(account_id)
+            else:
+                credentials = authenticator.authenticate()
+                client = GmailClient(credentials)
+            reader = GmailContentReader(client)
             content = reader.get_content(message_id)
             repository.record_search_content(account_id,message_id,content.pop('_classification_body',content.get("body", "")))
             existing=repository.get(account_id,message_id)
             repository.record_list_headers(account_id, message_id, {**dict(existing.list_headers or ()),**content.pop("list_headers", {})})
-            repository.update_labels(account_id, message_id, content.pop("label_ids", ()))
+            repository.update_labels(account_id, message_id, content.pop("label_ids", ()), external=True)
             classifier=getattr(app.state,'message_classifier',None)
             if classifier is not None:
                 classifier.classify(repository.get(account_id,message_id))
             return content
+        except MailboxAuthorizationRequired:
+            saved = saved_text()
+            if saved is not None:
+                return saved
+            raise
         except ValueError as error:
             raise HTTPException(400, "Invalid or oversized MIME content") from error
         except HttpError as error:
             status = error.resp.status
+            if status == 401:
+                saved = saved_text()
+                if saved is not None:
+                    return saved
+                raise MailboxAuthorizationRequired(authenticator.token_revision()) from error
             if status in (403, 404):
                 raise HTTPException(
                     status_code=status,
@@ -315,6 +351,14 @@ def create_app(
     register_attachment_routes(app, repository, gmail.client)
     register_batch3_routes(app, repository, data_root, gmail, model_factory=chat_model_factory, unsubscribe_verifier=unsubscribe_verifier, unsubscribe_sender=unsubscribe_sender,manual_validator=manual_validator,unsubscribe_browser=unsubscribe_browser,unsubscribe_reader=unsubscribe_reader,unsubscribe_recipient=unsubscribe_recipient)
 
+    from email_agent.api.canonical_taxonomy import register_canonical_taxonomy
+    register_canonical_taxonomy(app,repository,data_root / 'data' / 'categories.db')
+    from email_agent.api.manual_categories import register_manual_categories
+    register_manual_categories(app,repository,data_root / 'data' / 'categories.db')
+    from email_agent.infrastructure.database.read_revisions import initialize_read_revisions
+    initialize_read_revisions(repository.database_path)
+
+
     frontend_dist = PROJECT_ROOT / "frontend" / "dist"
 
     if frontend_dist.joinpath("index.html").is_file():
@@ -324,6 +368,10 @@ def create_app(
             name="frontend",
         )
 
+    from email_agent.infrastructure.server_safety import server_mode
+    if server_mode():
+        from email_agent.api.server_security import install_server_security
+        install_server_security(app)
     return app
 
 

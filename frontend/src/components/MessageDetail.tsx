@@ -1,3 +1,5 @@
+import {DecisionTrace} from './DecisionTrace'
+import {WorkflowControl} from './WorkflowControl'
 import { useEffect, useRef } from 'react'
 import { motion, useReducedMotion } from 'motion/react'
 import { X } from 'lucide-react'
@@ -38,10 +40,12 @@ export function MessageDetail({ message, onClose, onChanged, revision }: { messa
   }, [])
   return <motion.div className="v5-overlay" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={onClose}>
     <motion.aside ref={dialog} className="v5-detail" initial={reduceMotion ? false : { x: '100%' }} animate={{ x: 0 }} exit={reduceMotion ? undefined : { x: '100%' }} transition={{ duration: reduceMotion ? 0 : 0.22 }} onClick={event => event.stopPropagation()} role="dialog" aria-modal="true" aria-labelledby="message-subject">
+      <WorkflowControl key={message.account_id+message.id} account={message.account_id} id={message.id} onChanged={onChanged}/>
       <div className="v5-detail-header"><span>{message.account_id === 'personal' ? 'PERSONAL GMAIL' : 'BGU UNIVERSITY'}</span><button ref={close} onClick={onClose} aria-label="Close details"><X size={20} /></button></div>
       <h2 id="message-subject" dir="auto">{message.subject || '(No subject)'}</h2>
       <MessageActions key={`${message.account_id}:${message.id}`} account={message.account_id} messageId={message.id} onChanged={onChanged} revision={revision} />
       <SemanticTimeline key={`evidence:${message.account_id}:${message.id}`} account={message.account_id} id={message.id} />
+      <DecisionTrace key={'trace:'+message.account_id+':'+message.id} account={message.account_id} id={message.id}/>
       <EmailBody key={`${message.account_id}:${message.id}`} accountId={message.account_id} messageId={message.id} />
     </motion.aside>
   </motion.div>

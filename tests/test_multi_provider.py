@@ -24,27 +24,15 @@ class MultiProviderTests(unittest.TestCase):
         result=provider.analyze(ModelCapability('openai','exact-snapshot',64000),'System',{'messages':[{'id':'m0'}],'catalog':[]},fixture.SCHEMA)
         body=provider.http.request.call_args.args[1]
         self.assertEqual(body['max_completion_tokens'],2048);self.assertNotIn('temperature',body);self.assertNotIn('max_tokens',body);self.assertFalse(body['store']);self.assertEqual(result.provider,'openai')
-    def test_openai_never_inherits_free_and_requires_explicit_paid_mode_and_scope(self):
+    def test_retired_openai_cannot_be_enabled_or_reserved_even_with_paid_mode(self):
         model=ModelCapability('openai','snapshot',64000,structured=True,validated=True,free=True,quality={'en':1})
-        self.hybrid.register(model);self.hybrid.configure('openai',True)
-        self.hybrid.record_model_check('personal',model,{'passed':True},'fixture')
-        self.hybrid.grant('personal','openai',['snapshot'],10,100000,10000,10,'Fixture generic consent')
+        self.hybrid.register(model)
         self.assertFalse(next(m for m in self.hybrid.models() if m['provider']=='openai')['payload']['free'])
-        self.assertEqual(self.hybrid.candidates('personal'),[])
-        self.hybrid.authorize_paid('personal',model,10,100000,10000,10,'1','5','0.1','paid')
-        self.assertTrue(self.hybrid.free_only('personal'));self.assertEqual(self.hybrid.candidates('personal'),[])
+        with self.assertRaisesRegex(ValueError,'retired'):self.hybrid.configure('openai',True)
         self.hybrid.free_only('personal',False)
-        self.assertEqual([m.model for m in ModelRouter(self.hybrid).select('personal','en',1000)],['snapshot'])
-        self.assertEqual(self.hybrid.candidates('university'),[])
-        self.hybrid.free_only('personal',True);self.assertEqual(self.hybrid.candidates('personal'),[])
-    def test_paid_reservations_preserve_usd_ceiling_and_credential_binding(self):
-        model=ModelCapability('openai','snapshot',64000)
-        self.hybrid.register(model);self.hybrid.configure('openai',True)
-        self.hybrid.authorize_paid('personal',model,3,100000,10000,5,'1','5','0.001','paid')
-        self.hybrid.free_only('personal',False)
-        with self.assertRaises(ValueError):self.hybrid.reserve('personal',model,'over',['m'],1000,2048)
-        with self.hybrid.connect() as db:self.assertEqual(db.execute('SELECT reserved_usd FROM hybrid_paid_scopes').fetchone()[0],'0')
-        self.hybrid.credential_changed('openai');self.assertIsNone(self.hybrid.paid_scope('personal',model))
+        with self.assertRaisesRegex(ValueError,'retired'):self.hybrid.reserve('personal',model,'forbidden',['m'],100,100)
+        self.assertFalse(any(m.provider=='openai' for m in self.hybrid.candidates('personal')))
+
     def test_unprobed_cloud_cannot_enter_production_even_with_mocked_qualification_flags(self):
         cap=self.cap('mistral')
         with self.hybrid.connect() as db:db.execute("DELETE FROM hybrid_model_checks WHERE provider='mistral'")
@@ -82,6 +70,53 @@ class MultiProviderTests(unittest.TestCase):
         self.assertFalse(self.hybrid.model_checked('personal','mistral',model.model))
         self.assertEqual(self.hybrid.candidates('personal'),[])
         with self.hybrid.connect() as db:self.assertEqual(db.execute('SELECT COUNT(*) FROM hybrid_attempts').fetchone()[0],1)
+
+    def test_explicit_shared_free_access_mirrors_changes_without_resetting_usage(self):
+        self.cap('mistral');self.cap('groq')
+        local_before=self.hybrid.provider('ollama')['enabled']
+        with self.hybrid.connect() as db:before=db.execute('SELECT COUNT(*) FROM hybrid_grants').fetchone()[0]
+        self.hybrid.share_provider_settings(['mistral'],'User requests both mailboxes; Free-only; no paid fallback')
+        for account in ('personal','university'):self.assertTrue(self.hybrid.standing(account,'mistral'))
+        self.hybrid.authorize_standing('university',['groq'],'Explicit shared provider action')
+        self.assertTrue(self.hybrid.standing('personal','groq'))
+        self.hybrid.select_models('university','mistral',['evaluated-fixture'])
+        with self.hybrid.connect() as db:
+            self.assertEqual([r[0] for r in db.execute("SELECT models FROM hybrid_model_preferences WHERE provider='mistral' ORDER BY account_id")],['["evaluated-fixture"]']*2)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM hybrid_grants').fetchone()[0],before)
+        self.hybrid.revoke('personal','mistral')
+        for account in ('personal','university'):self.assertFalse(self.hybrid.account_allows(account,'mistral'))
+        self.assertEqual(self.hybrid.provider('ollama')['enabled'],local_before)
+    def test_shared_settings_require_explicit_reference_and_never_share_paid_access(self):
+        with self.assertRaises(ValueError):self.hybrid.share_provider_settings(['mistral'],'')
+        with self.assertRaises(ValueError):self.hybrid.share_provider_settings(['openai'],'reference')
+        self.hybrid.authorize_standing('personal',['mistral'],'Account-specific permission')
+        self.assertFalse(self.hybrid.standing('university','mistral'))
+    def test_billing_402_blocks_provider_and_falls_back_without_payment(self):
+        from email_agent.infrastructure.ai.hybrid_providers import JSONTransport,ORIGINS
+        self.cap('mistral',.99);other=self.cap('groq',.95)
+        transport=JSONTransport(ORIGINS['mistral']);transport.last_capacity={}
+        failure=transport._failure({'error':{'type':'billing_api_budget_exhausted','code':'2303'}},402)
+        self.assertEqual(failure.state,'provider_budget_exhausted')
+        cloud=Mock();cloud.analyze.side_effect=failure
+        backup=Mock();backup.analyze.return_value=InferenceResult('{}','groq',other.model,{},.1)
+        result,_=HybridInference(self.hybrid,{'mistral':cloud,'groq':backup}.__getitem__).run('personal','budget-fallback',['m'],'System',{},fixture.SCHEMA,'en','cloud')
+        self.assertEqual(result.provider,'groq')
+        self.assertFalse(self.hybrid.healthy('mistral','another-model'))
+        self.assertTrue(self.hybrid.free_only('personal'))
+
+    def test_existing_recorded_402_repairs_only_health_and_is_idempotent(self):
+        model=self.cap('mistral')
+        attempt=self.hybrid.reserve('personal',model,'historic-billing',['m'],100,100)
+        failure=ModelFailure('provider_unavailable','Historical safe diagnostic',402,402)
+        failure.safe_context={'type':'billing_api_budget_exhausted'}
+        self.hybrid.finish(attempt,'failed',error=failure)
+        for _ in range(2):
+            with self.hybrid.connect() as db:self.hybrid.repair_budget_diagnostics(db)
+        with self.hybrid.connect() as db:
+            self.assertEqual(db.execute('SELECT error FROM hybrid_attempts WHERE id=?',(attempt,)).fetchone()[0],'provider_unavailable')
+            self.assertEqual(db.execute("SELECT last_error FROM hybrid_health WHERE provider='mistral' AND model='*'").fetchone()[0],'provider_budget_exhausted')
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM hybrid_attempts').fetchone()[0],1)
+        self.assertFalse(self.hybrid.healthy('mistral','different-model'))
 
 
 class MultiProviderAPITests(unittest.TestCase):
@@ -121,7 +156,7 @@ class MultiProviderAPITests(unittest.TestCase):
         self.assertEqual(self.app.state.ai_quota.status()['remaining'],0)
     def test_openai_cannot_be_enabled_or_granted_free_consent(self):
         api=self.api();root='/api/hybrid/personal/providers/openai'
-        self.assertEqual(api.post(root,headers=self.headers,json={'enabled':True,'key':'fixture-private'}).status_code,200)
+        self.assertEqual(api.post(root,headers=self.headers,json={'enabled':True,'key':'fixture-private'}).status_code,400)
         self.assertFalse(self.app.state.hybrid_store.provider('openai')['enabled'])
         self.assertEqual(api.post(root,headers=self.headers,json={'enabled':True}).status_code,400)
         scope=dict(approved=True,models=['any'],requests=1,input_tokens=1000,output_tokens=1000,messages=1,free_only_confirmed=True,request_id='free')

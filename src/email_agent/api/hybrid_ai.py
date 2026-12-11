@@ -13,7 +13,7 @@ from email_agent.api.message_management import authorize_local_change
 from email_agent.application.hybrid_ai import ModelCapability,ACTIVE_PROVIDERS,SETUP_PROVIDERS
 from email_agent.application.hybrid_evaluation import SemanticEvaluation
 from email_agent.application.hybrid_organizer import HybridOrganizer
-from email_agent.infrastructure.ai.hybrid_providers import LocalModelProvider,OpenAICompatibleProvider,GeminiProvider,local_endpoint
+from email_agent.infrastructure.ai.hybrid_providers import LocalModelProvider,OpenAICompatibleProvider,GeminiProvider,local_endpoint,cloudflare_endpoint
 from email_agent.infrastructure.database.hybrid_store import SQLiteHybridStore,LocalSecretStore
 from email_agent.infrastructure.gmail.request_policy import sync_lock,SyncBusyError
 from email_agent.workers.fill_content import fill_lock
@@ -27,6 +27,7 @@ class ModelSelection(StrictRequest):
 class ProviderConfig(StrictRequest):
     enabled:StrictBool
     connect_metadata:StrictBool=False
+    cloudflare_account_id:str|None=Field(default=None,pattern=r'^[0-9a-fA-F]{32}$')
     key:SecretStr|None=None
     endpoint:str|None=Field(default=None,max_length=250)
     trusted_lan:StrictBool=False
@@ -90,8 +91,8 @@ def register_hybrid_routes(app,root,organizer,dispatcher,automation,legacy_setti
                 cap=ModelCapability(**existing['payload'])
                 store.register(replace(cap,generation=True,structured=True),existing['free_until'])
                 store.record_model_check(proof['account_id'],cap,dict(passed=True,source='persisted_legacy_generation',successful_requests=proof['n'],quality_qualified=cap.validated),'legacy-provenance')
-    def provider(name):
-        if name not in ACTIVE_PROVIDERS:raise ValueError('Provider permanently retired from active use; credentials and history retained')
+    def provider(name,metadata_only=False):
+        if name not in ACTIVE_PROVIDERS and not (metadata_only and name in SETUP_PROVIDERS):raise ValueError('Provider permanently retired from active use; credentials and history retained')
         config=store.provider(name)
         if name=='ollama':return LocalModelProvider(config['endpoint'],key(name),bool(config['trust_lan']),context=max(4096,min(32768,int(os.getenv('POSTMARK_LOCAL_CONTEXT','16384')))),resource_check=resources.local_allowed)
         if name=='siliconflow' and config['endpoint'] is None:raise ValueError('Choose SiliconFlow International (.com) or China (.cn) before connecting')
@@ -117,7 +118,58 @@ def register_hybrid_routes(app,root,organizer,dispatcher,automation,legacy_setti
             state='metadata_connected'
         except Exception:state='offline'
         with store.connect() as db:db.execute('UPDATE hybrid_providers SET last_state=?,last_checked=? WHERE provider=\'ollama\'',(state,time.time()))
+    def maintain_cloudflare():
+        config=store.provider('cloudflare')
+        if not config['enabled'] or not store.standing('personal','cloudflare') or not key('cloudflare'):return
+        if (config['last_checked'] or 0)>time.time()-(72000 if store.cloudflare_free_verified() else 3600):return
+        operation='cf-policy-'+uuid.uuid4().hex;revision=store.credential_revision('cloudflare')
+        with store.connect() as db:db.execute("INSERT INTO hybrid_discovery(id,account_id,provider,status,credential_revision) VALUES(?,'personal','cloudflare','running',?)",(operation,revision))
+        adapter=provider('cloudflare')
+        def reserve_metadata():
+            with store.connect() as db:return db.execute('UPDATE hybrid_discovery SET requests=requests+1 WHERE id=? AND requests<3',(operation,)).rowcount==1
+        adapter.metadata_reserve=reserve_metadata
+        try:
+            adapter.discover();info=adapter.discovery_info
+        except Exception:
+            info=dict(account_free_verified=False,verified_at=time.time(),free_verification_reason='Automatic free-plan check failed; inference is blocked until verified')
+        with store.connect() as db:
+            db.execute("UPDATE hybrid_discovery SET status='done',result=? WHERE id=?",(json.dumps(dict(provider_info=info)),operation))
+            db.execute("UPDATE hybrid_providers SET last_checked=? WHERE provider='cloudflare'",(time.time(),))
+    def maintain_cloud_network():
+        # The single maintenance owner checks at most once per minute. Heal
+        # transport failures only; provider429/503 and disabled circuits remain.
+        with store.connect() as db:
+            names=[r[0] for r in db.execute("SELECT DISTINCT h.provider FROM hybrid_health h JOIN hybrid_providers p USING(provider) WHERE p.enabled=1 AND h.disabled=0 AND h.last_error='network_unavailable' AND h.until>?",(time.time(),))]
+        for name in names:
+            transport=getattr(provider(name),'http',None)
+            if transport is None or not transport.reachable():continue
+            with store.connect() as db:
+                if db.execute("UPDATE hybrid_health SET until=0 WHERE provider=? AND disabled=0 AND last_error='network_unavailable'",(name,)).rowcount:
+                    db.execute("INSERT INTO hybrid_events(event,provider,detail) VALUES('provider_network_recovered',?,'Credential-free HEAD check reached provider; only transport cooldown cleared')",(name,))
+    app.state.maintain_cloud_network=maintain_cloud_network
+    app.state.maintain_cloudflare=maintain_cloudflare
     hybrid=HybridOrganizer(store,organizer,provider,legacy,maintain_local)
+    from email_agent.application.tag_pipeline import TagPipeline
+    from email_agent.infrastructure.database.tag_store import SQLiteTagStore
+    tag_store=SQLiteTagStore(organizer.store,store)
+    tag_store.initialize()
+    from email_agent.application.excluded_mail_review import ExcludedMailReview
+    from email_agent.infrastructure.database.excluded_review_store import ExcludedReviewStore
+    from email_agent.infrastructure.database.sqlite_message_category_repository import SQLiteMessageCategoryRepository
+    mailbox_store=ExcludedReviewStore(organizer.store,SQLiteMessageCategoryRepository(store.path))
+    mailbox_store.initialize()
+    app.state.excluded_review_store=mailbox_store
+    from email_agent.application.merge_review import MergeReview
+    from email_agent.infrastructure.database.merge_review_store import MergeReviewStore
+    from email_agent.application.retention_review import InboxRetentionReview
+    from email_agent.infrastructure.database.retention_store import RetentionStore
+    retention_store=RetentionStore(organizer.store)
+    retention_store.initialize()
+    from email_agent.application.catalog_review import CatalogReview
+    from email_agent.infrastructure.database.catalog_review_store import CatalogReviewStore
+    hybrid.tag_pipeline=TagPipeline(tag_store,store,hybrid.inference,ExcludedMailReview(mailbox_store,store,hybrid.inference),review_catalog=True,merge_review=MergeReview(MergeReviewStore(tag_store),store,hybrid.inference),retention_review=InboxRetentionReview(retention_store,store,hybrid.inference),catalog_review=CatalogReview(CatalogReviewStore(tag_store),store,hybrid.inference))
+    app.state.tag_pipeline=hybrid.tag_pipeline
+
     def scope_progress(account_id,ids,state,model):
         from email_agent.application.semantic_organizer import row_fingerprint
         store.reconcile_other(account_id)
@@ -144,8 +196,9 @@ def register_hybrid_routes(app,root,organizer,dispatcher,automation,legacy_setti
     @app.get('/api/hybrid/{account_id}')
     def overview(account_id:str):
         account(account_id);result=store.overview(account_id)
+        with store.connect() as db:result['shared_provider_settings']=len(store.provider_accounts(account_id,db))>1
         result['providers']=[p for p in result['providers'] if p['provider'] in SETUP_PROVIDERS]
-        result['models']=[m for m in result['models'] if m['provider'] in SETUP_PROVIDERS]
+        result['models']=[m for m in result['models'] if m['provider'] in SETUP_PROVIDERS and (m['provider']!='openrouter' or m['payload']['free'] and m['free_until']>time.time())]
         result['models'].sort(key=lambda m:(m['provider'],m['provider']=='nvidia' and 'nemotron' not in m['model'].lower(),m['model']))
         grant=automation.current_grant(account_id)
         old=legacy_settings(account_id);policy=old.get('usage',{}).get('provider_policy',{})
@@ -172,18 +225,33 @@ def register_hybrid_routes(app,root,organizer,dispatcher,automation,legacy_setti
             with store.connect() as db:
                 discovery=db.execute("SELECT result FROM hybrid_discovery WHERE provider=? AND credential_revision=? AND status='done' ORDER BY rowid DESC LIMIT 1",(name,revision)).fetchone() if db.execute("SELECT 1 FROM sqlite_master WHERE name='hybrid_discovery'").fetchone() else None
             item['discovery_info']=json.loads(discovery[0]).get('provider_info',{}) if discovery and discovery[0] else {}
+            with store.connect() as db:
+                latest=db.execute('SELECT status,result FROM hybrid_discovery WHERE provider=? AND credential_revision=? ORDER BY rowid DESC LIMIT 1',(name,revision)).fetchone() if 'credential_revision' in {r[1] for r in db.execute('PRAGMA table_info(hybrid_discovery)')} else None
+            item['connection_error']=(json.loads(latest['result']).get('message') if latest and latest['status']=='failed' and latest['result'] else None)
             recent=bool(item['last_checked'] and item['last_checked']>time.time()-86400)
             healthy=not any(h['provider']==name and (h['model']=='*' or h['last_error'] in ('network_unavailable','provider_unavailable')) and (h['disabled'] or h['until']>time.time()) for h in result['health'])
             item['routing_active']=bool(item['enabled'] and (result['preference']!='local' or name=='ollama') and item['account_authorized'] and automation.enabled(account_id) and organizer.store.local_policy(account_id)['enabled'] and name in route_providers)
+            item['capacity_reason']=store.capacity_reason(name)
+            item['qualified_languages']=sorted({lang for route in result['eligible_routes'] if route['provider']==name for lang in route['languages']})
+            if item['capacity_reason']=='local_resource_pressure':item['routing_active']=False
             qualified=any(m['provider']==name and m['payload']['validated'] and any(v>=.9 for v in m['payload'].get('quality',{}).values()) for m in result['models'])
             with store.connect() as db:
                 testing=db.execute("SELECT 1 FROM qualification_providers p JOIN qualification_plans q ON q.id=p.plan_id WHERE q.status='approved' AND p.provider=? AND p.stage IN ('metadata','discovering','testing') LIMIT 1",(name,)).fetchone() if db.execute("SELECT 1 FROM sqlite_master WHERE name='qualification_plans'").fetchone() else None
+            budget_block=any(h['provider']==name and h['last_error']=='provider_budget_exhausted' and (h['disabled'] or h['until']>time.time()) for h in result['health'])
             item['readiness']='Not configured' if not item['configured'] else 'Ready' if item['routing_active'] else 'Disabled' if not item['enabled'] else 'Testing' if testing else 'Available later' if not healthy else 'Awaiting account permission' if not item['account_authorized'] else 'Idle' if qualified and name in route_providers else 'Available later' if qualified else 'Needs qualification'
-            item['connection']='Not configured' if not item['configured'] else 'Temporarily unavailable' if not healthy or item['last_state']=='offline' else 'Connected' if recent and item['last_state']=='metadata_connected' else 'Not tested'
+            if budget_block:item['readiness']='Provider budget exhausted'
+            elif item['capacity_reason']=='local_resource_pressure':item['readiness']='Memory constrained'
+            elif item['capacity_reason']=='provider_busy':item['readiness']='Busy'
+            item['connection']='Not configured' if not item['configured'] else 'Temporarily unavailable' if not healthy or item['last_state'] in ('offline','metadata_unavailable') else 'Connected' if recent and item['last_state']=='metadata_connected' else 'Not tested'
             if name=='nvidia':stage,action='Free Developer / Evaluation','Synthetic evaluation only; real mailbox routing is not permitted by the developer-endpoint terms'
             elif not item['configured']:stage,action='Needs a key','Add API key'
+            elif budget_block:stage,action='Provider budget exhausted','The provider rejected generation with HTTP 402. Other authorized free providers continue; no billing changes were made'
+            elif item['connection_error']:stage,action='Connection unavailable',item['connection_error']
+            elif name=='bytez' and item['discovery_info'].get('candidate_count')==0:stage,action='No usable free model',item['discovery_info'].get('free_verification_reason','Bytez returned no compatible candidates')
+            elif name=='bytez' and not item['discovery_info'].get('account_free_verified'):stage,action=('Needs free-credit verification','Verify available free credits and disabled billing in Bytez; catalog access alone does not authorize inference') if recent and item['last_state']=='metadata_connected' else ('Needs connection check','Save and connect the Bytez key; metadata only, no inference')
             elif name=='sambanova':stage,action='No usable free model','Keep disabled; no verified free inference entitlement'
-            elif name=='cloudflare' and not (item['discovery_info'].get('account_free_verified') and item['discovery_info'].get('verified_at',0)>time.time()-86400):stage,action='Needs free-tier verification','Account-scoped Billing Read is the documented subscription-read permission. Verify Workers Free, then test connection; no Billing Write or payment activation is required'
+            elif name=='cloudflare' and not (item['discovery_info'].get('account_free_verified') and item['discovery_info'].get('verified_at',0)>time.time()-86400):stage,action='Needs free-tier verification',item['discovery_info'].get('free_verification_reason') or 'Save API Token and Account ID, then verify connection. Account > Billing > Read is required to read the plan; do not activate billing'
+            elif name=='cloudflare' and not qualified:stage,action='Connection verified Ã‚Â· mail inactive','Free plan verified. A bounded synthetic test and separate mailbox permission are still required; no automatic inference'
             elif name=='siliconflow' and not item['key_validated']:stage,action='Connection not verified','Save the key and connect to verify metadata access. No inference is sent'
             elif name=='siliconflow' and not any(m['provider']==name and store.payment_allowed(account_id,ModelCapability(**m['payload'])) for m in result['models']):stage,action='No verified free model','Check account access and current zero-price eligibility; no paid fallback'
             elif name=='siliconflow' and not qualified:stage,action='Connected; not qualified','No compatible quality evidence for this provider/model yet. No automatic tests or mailbox submission'
@@ -191,6 +259,8 @@ def register_hybrid_routes(app,root,organizer,dispatcher,automation,legacy_setti
             elif not item['account_authorized']:stage,action='Needs account permission','Authorize this account after reviewing qualified language/task coverage'
             elif not item['enabled']:stage,action='Disabled','Enable provider; existing account permissions stay unchanged'
             elif not healthy:stage,action='Temporarily rate-limited','Wait for the recorded cooldown; other qualified providers continue'
+            elif item['capacity_reason']=='local_resource_pressure':stage,action='Memory constrained','Local work resumes when measured host memory permits a safe model load'
+            elif item['capacity_reason']=='provider_busy':stage,action='Busy','An actual leased request is using this provider capacity'
             elif item['routing_active']:stage,action='Ready for email processing','Eligible queued work resumes automatically'
             else:stage,action='Waiting for eligible work','Check task/language fit and approved capacity in Advanced'
             item.update(setup_status=stage,next_action=action)
@@ -214,10 +284,10 @@ def register_hybrid_routes(app,root,organizer,dispatcher,automation,legacy_setti
     app.state.ai_status_snapshot=overview
 
     @app.get('/api/usage')
-    def usage_report(account:str='personal',start:float|None=None,end:float|None=None,provider:str|None=None,model:str|None=None,task:str|None=None,offset:int=0):
+    def usage_report(account:str='personal',start:float|None=None,end:float|None=None,provider:str|None=None,model:str|None=None,task:str|None=None,offset:int=0,current_review:bool=False):
         from email_agent.infrastructure.database.usage_report import report
         try:
-            result=report(store,account,start,end,provider,model,task,offset)
+            result=report(store,account,start,end,provider,model,task,offset,current_review=current_review)
             result['resources']=resources.snapshot()
             return result
         except ValueError as exc:raise HTTPException(400,str(exc)) from exc
@@ -247,8 +317,16 @@ def register_hybrid_routes(app,root,organizer,dispatcher,automation,legacy_setti
             if not result['legacy_scope_fits'] and not gemini['routable']:gemini['reasons'].append('legacy_budget_cannot_fit_next_complete_request')
         return result
 
+    from email_agent.infrastructure.database.organization_monitor import OrganizationMonitor
+    monitor=OrganizationMonitor(store.path,organizer.store.categories)
+
+    @app.get('/api/hybrid/{account_id}/organization-monitor')
+    def organization_monitor(account_id:str):
+        account(account_id)
+        return monitor.snapshot(account_id)
+
     @app.get('/api/hybrid/{account_id}/other')
-    def other(account_id:str):account(account_id);return store.other_progress(account_id)
+    def other(account_id:str):account(account_id);return store.other_progress(account_id,reconcile=False)
 
     @app.get('/api/hybrid/{account_id}/tests')
     def tests(account_id:str):
@@ -271,13 +349,25 @@ def register_hybrid_routes(app,root,organizer,dispatcher,automation,legacy_setti
     def configure(account_id:str,name:str,payload:ProviderConfig,request:Request):
         authorize_local_change(request);account(account_id);execute(store.provider,name)
         if name not in SETUP_PROVIDERS:raise HTTPException(400,'Provider retired; saved credentials and history are retained')
+        if payload.cloudflare_account_id is not None and name!='cloudflare':raise HTTPException(400,'Cloudflare Account ID is only valid for Cloudflare')
+        cloudflare_url=None
+        if name=='cloudflare':
+            if payload.enabled and not (store.cloudflare_free_verified() and store.standing(account_id,name) and any(m['provider']==name and m['payload']['validated'] for m in store.models())):raise HTTPException(400,'Cloudflare requires verified free access, model qualification and account permission before activation')
+            if payload.endpoint:raise HTTPException(400,'Use Cloudflare Account ID; custom credential destinations are forbidden')
+            cloudflare_url=cloudflare_endpoint(payload.cloudflare_account_id) if payload.cloudflare_account_id else store.provider(name)['endpoint']
+            if not cloudflare_url:raise HTTPException(400,'Cloudflare requires both API Token and Account ID')
+        if name=='bytez' and payload.enabled and not any(m['provider']=='bytez' and m['payload']['free'] and m['free_until']>time.time() for m in store.models()):raise HTTPException(400,'Verify Bytez free-credit balance and billing settings before enabling inference')
+        if cloudflare_url and cloudflare_url!=store.provider(name)['endpoint']:store.credential_changed(name)
         if payload.key:
+            previous_key=key(name)
             execute(secrets.put,name,payload.key.get_secret_value())
-            store.observe_credential(name,payload.key.get_secret_value())
+            store.observe_credential(name,payload.key.get_secret_value(),explicit=previous_key!=payload.key.get_secret_value())
         if name=='ollama' and payload.endpoint:execute(local_endpoint,payload.endpoint,key(name),payload.trusted_lan)
         elif payload.endpoint:raise HTTPException(400,'Cloud origins are fixed; custom credential destinations are forbidden')
         if name!='ollama' and payload.enabled and not key(name):raise HTTPException(400,'A private credential is required')
-        execute(store.configure,name,False if payload.key and name!='ollama' else payload.enabled,payload.endpoint,payload.trusted_lan)
+        trusted=payload.trusted_lan if payload.endpoint or 'trusted_lan' in payload.model_fields_set else bool(store.provider(name)['trust_lan'])
+        execute(store.configure,name,False if payload.key and name!='ollama' else payload.enabled,cloudflare_url or payload.endpoint,trusted)
+        getattr(app.state,'invalidate_control_snapshot',lambda *_:None)()
         if payload.connect_metadata:
             return discover(account_id,name,Discovery(approved=True,request_id=uuid.uuid4().hex),request)
         return dict(saved=True,provider=name,configured=bool(key(name)) if name!='ollama' else True)
@@ -304,11 +394,11 @@ def register_hybrid_routes(app,root,organizer,dispatcher,automation,legacy_setti
         def reserve_metadata():
             with store.connect() as db:
                 return db.execute('UPDATE hybrid_discovery SET requests=requests+1 WHERE id=? AND requests<3',(payload.request_id,)).rowcount==1
-        try:selected=execute(provider,name)
+        try:selected=execute(provider,name,True)
         except HTTPException as exc:
             with store.connect() as db:db.execute("UPDATE hybrid_discovery SET status='failed',result=? WHERE id=?",(json.dumps({'error':exc.detail}),payload.request_id))
             raise
-        if name in ('gemini','cloudflare'):selected.metadata_reserve=reserve_metadata
+        if name in ('gemini','cloudflare','openrouter','bytez'):selected.metadata_reserve=reserve_metadata
         elif not reserve_metadata():raise HTTPException(409,'Metadata scope exhausted')
         try:
             found=selected.discover();existing={(m['provider'],m['model']):m for m in store.models()}
@@ -336,9 +426,18 @@ def register_hybrid_routes(app,root,organizer,dispatcher,automation,legacy_setti
             from email_agent.application.model_errors import classify_error
             failure=classify_error(exc)
             error=dict(error=str(exc) if isinstance(exc,ValueError) else failure.state,http_status=getattr(failure,'http_status',None),region=('international' if store.provider(name)['endpoint']=='https://api.siliconflow.com/v1' else 'china') if name=='siliconflow' else None)
+            if name in ('bytez','openrouter'):
+                reason=getattr(failure,'safe_context',{}).get('reason_class')
+                explanation=('The documented Bytez model catalog incorrectly requires modelId. The provider must repair its catalog endpoint; changing the key is not indicated.' if reason=='catalog_contract_mismatch' else
+                    'The provider rejected the key or its access permissions.' if failure.http_status in (401,403) else
+                    'Metadata is rate limited; wait for the provider cooldown.' if failure.http_status==429 else
+                    'The provider metadata service failed; the saved key is retained.' if failure.http_status and failure.http_status>=500 else
+                    'Metadata connection failed; check provider availability and key permissions.')
+                error['message']=f'{name}: HTTP {failure.http_status or "not reported"}. {explanation} No inference was sent.'
             with store.connect() as db:
                 db.execute("UPDATE hybrid_discovery SET status='failed',result=? WHERE id=?",(json.dumps(error),payload.request_id))
-                db.execute("UPDATE hybrid_providers SET last_state='offline',last_checked=? WHERE provider=?",(time.time(),name))
+                db.execute("UPDATE hybrid_providers SET last_state=?,last_checked=? WHERE provider=?",('metadata_unavailable' if failure.http_status and failure.http_status>=500 else 'offline',time.time(),name))
+            if name in ('bytez','openrouter'):raise HTTPException(502,error['message']) from None
             if name=='siliconflow':raise HTTPException(502,'SiliconFlow '+str(error['http_status'] or error['error'])+' on the selected '+str(error['region'])+' API; check the regional account/key. No other region was tried') from None
             return execute(lambda:(_ for _ in ()).throw(exc))
 
@@ -376,6 +475,9 @@ def register_hybrid_routes(app,root,organizer,dispatcher,automation,legacy_setti
         found=next((m for m in store.models() if m['provider']==name and m['model']==payload.model),None)
         if not found:raise HTTPException(400,'Discover the model first')
         cap=ModelCapability(**found['payload'])
+        if cap.output_limit>2048:raise HTTPException(400,'This test control approves 2048 output tokens; use the explicitly approved output-amendment plan')
+        if name=='cloudflare' and not store.payment_allowed(account_id,cap):raise HTTPException(400,'Verify current Cloudflare Workers Free access before a synthetic test')
+        if name=='bytez' and not cap.free:raise HTTPException(400,'Bytez free-credit balance and billing settings are unverified; no inference sent')
         if name=='openai' and not store.payment_allowed(account_id,cap):raise HTTPException(400,'Explicit OpenAI paid scope and payment-mode approval required')
         if name not in ('ollama','openai') and not payload.free_account_confirmed:raise HTTPException(400,'Explicitly verify the account/model free eligibility first')
         if name=='openrouter' and not cap.free:raise HTTPException(400,'Unknown or nonzero OpenRouter pricing is ineligible')
@@ -430,6 +532,7 @@ def register_hybrid_routes(app,root,organizer,dispatcher,automation,legacy_setti
         found=next((m for m in store.models() if m['provider']==name and m['model']==payload.model),None)
         if not found:raise HTTPException(400,'Discover the installed/available model first')
         cap=ModelCapability(**found['payload'])
+        if cap.output_limit>2048:raise HTTPException(400,'This evaluation control approves 2048 output tokens; use the explicitly approved output-amendment plan')
         if name not in ('ollama','openai') and not cap.free:raise HTTPException(400,'This model has no verified free eligibility; a checkbox cannot make a paid or unknown-cost model free')
         base=execute(provider,name);operation='eval:'+payload.request_id
         if name=='openrouter' and not cap.free:raise HTTPException(400,'This model has no verified zero-price free eligibility')

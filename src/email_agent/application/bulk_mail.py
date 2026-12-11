@@ -10,8 +10,10 @@ from email_agent.application.semantic_dimensions import document_type
 class BulkMailStore(Protocol):
     def rows(self,account,scope): ...
     def frame(self,account,id): ...
+    def conflict(self,account,id,ignore_action=None): ...
     def create(self,account,operation,criterion,items,excluded): ...
     def body_digest(self,account,id): ...
+    def restore_ids(self,account,id): ...
     def uncertain(self,id): ...
     def mark_deleted(self,account,id,operation): ...
     def get(self,account,id,offset=0): ...
@@ -22,12 +24,16 @@ class BulkMailStore(Protocol):
     def release(self,account,id,due=0): ...
 
 class BulkMail:
-    def __init__(self,messages,assignments,store:BulkMailStore,provider,allowed,protect,operation_lock):
+    def __init__(self,messages,assignments,store:BulkMailStore,provider,allowed,protect,operation_lock,on_decided=None):
         self.messages,self.assignments,self.store=messages,assignments,store
         self.provider,self.allowed,self.protect,self.operation_lock=provider,allowed,protect,operation_lock
-    def context(self,account,id):
+        self.on_decided=on_decided
+    def context(self,account,id,*,manual=False):
         message=self.messages.get(account,id)
         if message is None:raise LookupError('Message does not belong to this account')
+        if manual:
+            fingerprint=hashlib.sha256(json.dumps([account,id,message.sender,message.subject,message.label_ids],sort_keys=True).encode()).hexdigest()
+            return message,{},{},fingerprint
         current=self.assignments.message_details(account,id) or {}
         decision={key:current.get(key) for key in ('category_id','status','source','reason','rule_version')}
         frame=self.store.frame(account,id)
@@ -63,18 +69,25 @@ class BulkMail:
         for row in self.store.rows(account,scope):
             id=row['message_id']
             if requested is not None and id not in requested:continue
-            m,d,f,fingerprint=self.context(account,id)
+            m,d,f,fingerprint=self.context(account,id,manual=criterion is None)
             if criterion and self.identity(criterion,m,d,f)!=target:continue
             seen.add(id);labels=set(m.label_ids or ())
             item=dict(message_id=id,sender=m.sender,subject=m.subject,fingerprint=fingerprint,label_ids=list(m.label_ids or ()))
-            reason=None
+            reason=self.store.conflict(account,id)
             if operation in ('restore','delete') and 'TRASH' not in labels:reason='Not currently in Trash'
             if operation=='trash' and 'TRASH' in labels:reason='Already in Trash'
-            if operation!='restore':reason=reason or self.protect(account,m,d,operation,criterion is not None)
+            if operation!='restore' and criterion is not None:reason=reason or self.protect(account,m,d,operation,criterion is not None)
             if reason:excluded.append({**item,'reason':reason})
             else:items.append(item)
         if requested is not None and seen!=requested:raise ValueError('Selection no longer matches this account and current filters; select again')
-        return self.store.create(account,operation,dict(scope=scope,kind=criterion or ('selected' if ids is not None else 'all_matching'),anchor=anchor),items,excluded)
+        return self.store.create(account,operation,dict(scope=scope,kind=criterion or ('selected' if ids is not None else 'all_matching'),anchor=anchor,manual_selection=criterion is None),items,excluded)
+    def restore_preview(self,account,id):
+        original=self.store.get(account,id)
+        if original['operation']!='trash' or not original['approved'] or original['status']=='running':raise ValueError('Only a completed confirmed Trash operation can be restored')
+        ids=self.store.restore_ids(account,id)
+        if not ids:raise ValueError('No messages from this operation remain in Trash')
+        return self.preview(account,'restore',dict(view='trash',search=''),ids)
+
     def reconcile(self,account,id):
         state=self.store.get(account,id)
         if not state['approved']:raise ValueError('No approved operation to reconcile')
@@ -110,9 +123,12 @@ class BulkMail:
                 for item in self.store.pending(id):
                     message_id=item['message_id'];started=False
                     try:
-                        m,d,f,fingerprint=self.context(account,message_id)
+                        manual=state['criterion'].get('manual_selection') is True and state['criterion']['kind'] in ('selected','all_matching')
+                        m,d,f,fingerprint=self.context(account,message_id,manual=manual)
                         if fingerprint!=item['fingerprint']:raise ValueError('Message or classification changed since preview')
-                        if state['operation']!='restore':
+                        conflict=self.store.conflict(account,message_id,ignore_action=id)
+                        if conflict:raise ValueError(conflict)
+                        if state['operation']!='restore' and not manual:
                             reason=self.protect(account,m,d,state['operation'],state['criterion']['kind'] not in ('selected','all_matching'))
                             if reason:raise ValueError(reason)
                         labels=provider.labels(message_id)
@@ -128,6 +144,7 @@ class BulkMail:
                             if updated is None or state['operation']=='trash' and 'TRASH' not in updated or state['operation']=='restore' and 'TRASH' in updated:raise ValueError('Requested labels were not verified')
                             self.messages.update_labels(account,message_id,updated)
                             if state['operation']=='restore':self.assignments.resolve_placement(account,message_id)
+                        if self.on_decided:self.on_decided(account,message_id,state['operation'])
                         self.store.mark(id,message_id,'succeeded',{'verification':'authoritative_gmail_readback'})
                     except Exception as exc:
                         status=getattr(getattr(exc,'resp',None),'status',None)

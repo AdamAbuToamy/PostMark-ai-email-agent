@@ -13,6 +13,7 @@ class SQLiteCategoryRepository:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
 
         with closing(sqlite3.connect(self._db_path)) as db, db:
+            db.execute("PRAGMA journal_mode=WAL")
             db.execute("""
                 CREATE TABLE IF NOT EXISTS categories (
                     id TEXT PRIMARY KEY,
@@ -32,6 +33,7 @@ class SQLiteCategoryRepository:
             """)
             self._ensure_icon_columns(db)
             db.execute('CREATE TABLE IF NOT EXISTS local_category_accounts(category_id TEXT PRIMARY KEY,account_id TEXT NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS account_category_archive(account_id TEXT,category_id TEXT,reset_id TEXT,PRIMARY KEY(account_id,category_id))')
             db.execute('CREATE TABLE IF NOT EXISTS category_aliases(alias TEXT PRIMARY KEY,target TEXT NOT NULL)')
 
 
@@ -81,13 +83,29 @@ class SQLiteCategoryRepository:
     def list_categories(self, account_id=None) -> list[dict]:
         with closing(sqlite3.connect(self._db_path)) as db, db:
             db.row_factory = sqlite3.Row
-            return [
+            rows = [
                 dict(row) for row in db.execute("""
                     SELECT id, name, source, icon_key
                     FROM categories c WHERE source!='retired' AND (? IS NULL OR NOT EXISTS(SELECT 1 FROM local_category_accounts v WHERE v.category_id=c.id) OR EXISTS(SELECT 1 FROM local_category_accounts v WHERE v.category_id=c.id AND v.account_id=?))
                     ORDER BY name
                 """,(account_id,account_id))
             ]
+
+            from email_agent.infrastructure.database.category_visibility import archived_ids
+            hidden=archived_ids(db,account_id,'main')
+            rows=[row for row in rows if row['id'] not in hidden]
+            if hidden:
+                for row in rows:row['review_inbox']=True
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='canonical_taxonomy_version'").fetchone() and db.execute('SELECT 1 FROM canonical_taxonomy_version').fetchone():
+                hierarchy={r['category_id']:dict(r) for r in db.execute('SELECT * FROM category_hierarchy')}
+                for row in rows:
+                    h=hierarchy.get(row['id'],{})
+                    row.update(kind=h.get('kind','unresolved' if row['id']=='other' else 'legacy'),parent_id=h.get('parent_id'),publication_state=h.get('state','unmapped'))
+            return rows
+
+    def canonical_mode(self):
+        with closing(sqlite3.connect(self._db_path)) as db:
+            return bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='canonical_taxonomy_version'").fetchone() and db.execute('SELECT 1 FROM canonical_taxonomy_version').fetchone())
 
     def resolve(self, category_id):
         with closing(sqlite3.connect(self._db_path)) as db:
@@ -118,6 +136,7 @@ class SQLiteCategoryRepository:
         icon_key: str,
     ) -> bool:
         validate_category_icon(icon_key)
+        if self.canonical_mode():return False
 
         with closing(sqlite3.connect(self._db_path)) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -138,6 +157,7 @@ class SQLiteCategoryRepository:
             return cursor.rowcount == 1
 
     def approve(self, proposal_id: int) -> bool:
+        if self.canonical_mode():raise ValueError('Use Suggested Sections to choose a parent and approve permanent structure')
         with closing(sqlite3.connect(self._db_path)) as db, db:
             db.execute("BEGIN IMMEDIATE")
 

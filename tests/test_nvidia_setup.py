@@ -13,9 +13,9 @@ class NvidiaSetupTests(unittest.TestCase):
   self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
   self.store=SQLiteHybridStore(Path(self.tmp.name)/'mail.db');self.store.initialize()
  def test_openrouter_is_archived_without_secret_deletion(self):
-  self.assertNotIn('openrouter',SETUP_PROVIDERS)
+  self.assertNotIn('openrouter',SETUP_PROVIDERS);self.assertNotIn('openrouter',ACTIVE_PROVIDERS)
   secrets=LocalSecretStore(Path(self.tmp.name)/'secrets');secrets.put('openrouter','retained-private-key')
-  with self.assertRaisesRegex(ValueError,'retired'):self.store.configure('openrouter',True)
+  self.store.configure('openrouter',False);self.assertFalse(self.store.provider('openrouter')['enabled'])
   self.assertEqual(secrets.get('openrouter'),'retained-private-key')
  def test_nvidia_discovery_preserves_exact_ids_and_never_claims_production_free(self):
   adapter=OpenAICompatibleProvider('nvidia','private-fixture-key');adapter.http=Mock()

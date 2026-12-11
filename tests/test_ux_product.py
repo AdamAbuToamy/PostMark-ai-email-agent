@@ -95,16 +95,16 @@ class ProductStoreTests(unittest.TestCase):
         self.assertEqual(store.progress('personal')['review_required'],0)
 
     def test_approval_and_dismissal_survive_reclassification_and_disappear_from_pending(self):
-        for i in range(2):self.add('ci'+str(i),'Workflow failed',sender='postmark-synthetic-2@github.com')
+        for i in range(2):self.add('ci'+str(i),'Workflow failed',sender='notifications@github.com')
         group=self.organization.overview('personal',state='pending')['groups'][0]
         self.organization.decide_group('personal',group['key'],group['fingerprint'],'approve')
         self.classifier.run('personal')
         self.assertEqual(self.organization.overview('personal',state='pending')['total'],0)
         applied=self.organization.overview('personal',state='applied')['groups'][0]
         self.assertFalse(applied['can_approve'])
-        self.add('ci-new','Workflow failed',sender='postmark-synthetic-2@github.com')
+        self.add('ci-new','Workflow failed',sender='notifications@github.com')
         self.assertEqual(self.classifier.assignments.message_details('personal','ci-new')['category_id'],'github_ci')
-        for i in range(2):self.add('pr'+str(i),'Pull request #42',sender='postmark-synthetic-2@github.com')
+        for i in range(2):self.add('pr'+str(i),'Pull request #42',sender='notifications@github.com')
         group=self.organization.overview('personal',state='pending')['groups'][0]
         self.organization.decide_group('personal',group['key'],group['fingerprint'],'dismiss')
         self.classifier.run('personal')

@@ -1,3 +1,5 @@
+import { readJson } from './safeRead'
+import { mailboxCacheGeneration, saveMailboxSnapshot, invalidateMailboxSnapshots } from './mailboxCache'
 export type AccountId = 'personal' | 'university'
 
 export interface EmailAccount {
@@ -15,13 +17,10 @@ export interface EmailMessage {
 }
 
 async function request<T>(path: string, signal?: AbortSignal): Promise<T> {
-  const response = await fetch(path, { signal })
-
-  if (!response.ok) {
-    throw new Error(`API request failed: ${response.status}`)
-  }
-
-  return response.json() as Promise<T>
+  const generation = mailboxCacheGeneration()
+  const value = await readJson<T>(path, {signal})
+  if (!signal?.aborted) saveMailboxSnapshot(path, value, generation)
+  return value
 }
 
 export interface SyncResult {
@@ -38,6 +37,7 @@ export const emailApi = {
     if (!response.ok) {
       throw new Error(`Sync failed: HTTP ${response.status}`)
     }
+    invalidateMailboxSnapshots()
     return response.json() as Promise<SyncResult>
   },
 
@@ -61,6 +61,8 @@ export interface EmailContent {
   date: string
   body: string
   html?: string
+  source?: 'gmail' | 'local_copy'
+  gmail_reconnect_required?: boolean
   external_images?: number
   external_image_hosts?: string[]
   attachments?: EmailAttachment[]
@@ -76,6 +78,10 @@ export async function getEmailContent(
   const response = await fetch(url, { signal })
 
   if (!response.ok) {
+    const problem = await response.json().catch(() => null) as { code?: string } | null
+    if (response.status === 401 && problem?.code === 'gmail_reconnect_required') {
+      throw new Error('Reconnect Gmail in Settings to load this message. No complete local copy is available.')
+    }
     throw new Error(`Unable to load message (HTTP ${response.status})`)
   }
 

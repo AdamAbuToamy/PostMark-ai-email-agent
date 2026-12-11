@@ -1,0 +1,80 @@
+{
+  "version": "website-action-scope-1",
+  "source": "synthetic offline adversarial oracle; no real mailbox data",
+  "recipient": "personal@example.test",
+  "cases": [
+    {
+      "id": "nested_recipient",
+      "payload": {
+        "profile": {
+          "email": "another@example.test"
+        }
+      },
+      "allowed": false
+    },
+    {
+      "id": "recipient_array",
+      "payload": {
+        "email": [
+          "personal@example.test",
+          "another@example.test"
+        ]
+      },
+      "allowed": false
+    },
+    {
+      "id": "nested_all_scope",
+      "payload": {
+        "preferences": {
+          "all_subscriptions": true
+        }
+      },
+      "allowed": false
+    },
+    {
+      "id": "duplicate_recipient",
+      "raw": "{\"email\":\"another@example.test\",\"email\":\"personal@example.test\"}",
+      "allowed": false
+    },
+    {
+      "id": "duplicate_operation",
+      "raw": "{\"action\":\"delete_account\",\"action\":\"unsubscribe\"}",
+      "allowed": false
+    },
+    {
+      "id": "nonfinite",
+      "raw": "{\"rate\":NaN}",
+      "allowed": false
+    },
+    {
+      "id": "own_recipient",
+      "payload": {
+        "email": "personal@example.test",
+        "action": "unsubscribe"
+      },
+      "allowed": true
+    },
+    {
+      "id": "foreign_recipient",
+      "payload": {
+        "email": "another@example.test"
+      },
+      "allowed": false
+    },
+    {
+      "id": "flat_all_scope",
+      "payload": {
+        "list": "all"
+      },
+      "allowed": false
+    },
+    {
+      "id": "flat_preferences",
+      "payload": {
+        "newsletter": false,
+        "reason": "too many messages"
+      },
+      "allowed": true
+    }
+  ]
+}

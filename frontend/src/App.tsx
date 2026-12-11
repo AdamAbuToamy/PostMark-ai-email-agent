@@ -1,3 +1,5 @@
+import { lastMailboxSnapshot, invalidateMailboxSnapshots } from './api/mailboxCache'
+import {ProposalNotifications} from './components/ProposalNotifications'
 import { useCallback, useEffect, useMemo, useState, useRef, lazy, Suspense, type ComponentProps } from 'react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import {
@@ -17,34 +19,36 @@ import {
   Mail,
   X,
   ArrowUpRight,
-  Menu,
-  XCircle,
 } from 'lucide-react'
 
 import { postLocal } from './api/actions'
 import { emailApi, type AccountId, type EmailMessage } from './api/emails'
 import { DrawIcon } from './components/DrawIcon'
-import { SidebarNavigation } from './components/SidebarNavigation'
+import { FloatingDoodles } from './components/FloatingDoodles'
+import { DockNavigation } from './components/DockNavigation'
 import { MessageDetail } from './components/MessageDetail'
 import { MailboxMessageRow } from './components/MailboxMessageRow'
-import type { Category } from './api/mailboxes'
+import { readLocal, type Category } from './api/mailboxes'
 import { CompactInsights } from './components/CompactInsights'
-import { Chat } from './components/Chat'
 import { Review } from './components/Review'
 import { Subscriptions } from './components/Subscriptions'
 import { useRoute, useRouteMessage, type Page } from './routing'
 const SettingsPage=lazy(()=>import('./components/SettingsPage').then(module=>({default:module.SettingsPage})))
+const CleanDashboard=lazy(()=>import('./components/CleanDashboard').then(module=>({default:module.CleanDashboard})))
 const MailManagementView=lazy(()=>import('./components/MailManagement').then(module=>({default:module.MailManagementView})))
 const LazyAutomaticCleanup=lazy(()=>import('./components/AutomaticCleanup').then(module=>({default:module.AutomaticCleanup})))
 function AutomaticCleanup(props:ComponentProps<typeof LazyAutomaticCleanup>){return <Suspense fallback={<p role="status">Loading cleanup settings…</p>}><LazyAutomaticCleanup {...props}/></Suspense>}
-import { OrganizationPanel } from './components/OrganizationPanel'
+import { OrganizationPage } from './components/OrganizationPage'
 import { CategoryManagement } from './components/CategoryManagement'
 import { ClassifiedMessages } from './components/ClassifiedMessages'
+import {LocalCategory} from './components/LocalCategory'
 import { DynamicCategory } from './components/DynamicCategory'
 import { getCategoryIcon } from './components/categoryIcons'
 const UsageDashboard=lazy(()=>import('./components/UsageDashboard').then(m=>({default:m.UsageDashboard})))
-import {SyncHistory} from './components/SyncHistory'
+
 import './styles/v5.css'
+import './styles/mobile.css'
+import './styles/control-pages.css'
 
 type DynamicPage = `category:${string}`
 
@@ -55,16 +59,15 @@ const navigation = [
   { id: 'jobs', title: 'Jobs', icon: BriefcaseBusiness },
   { id: 'courses', title: 'Courses', icon: GraduationCap },
   { id: 'promotions', title: 'Promotions', icon: Megaphone },
-  { id: 'chat', title: 'Chat', icon: Mail },
   { id: 'review', title: 'Needs Review', icon: ShieldAlert },
   { id: 'subscriptions', title: 'Subscriptions', icon: ReceiptText },
-  { id: 'cleanup-review', title: 'Cleanup', icon: ListChecks },
+  { id: 'cleanup-review', title: 'Clean', icon: ListChecks },
   { id: 'trash', title: 'Trash', icon: Trash2 },
   { id: 'spam', title: 'Spam', icon: ShieldAlert },
   { id: 'categories', title: 'Categories', icon: LayoutGrid },
-  { id: 'groups', title: 'Groups', icon: LayoutGrid },
+  { id: 'organization', title: 'Organization', icon: LayoutGrid },
   { id: 'ai-activity', title: 'AI Activity', icon: RefreshCw },
-  { id: 'sync-history', title: 'Sync & History', icon: RefreshCw },
+
   { id: 'settings', title: 'Settings', icon: Settings2 },
 ] as const
 
@@ -79,12 +82,6 @@ function getSender(sender: string) {
 }
 
 export default function App() {
-  const [pageVisible, setPageVisible] = useState(!document.hidden)
-  useEffect(() => {
-    const update = () => setPageVisible(!document.hidden)
-    document.addEventListener('visibilitychange', update)
-    return () => document.removeEventListener('visibilitychange', update)
-  }, [])
   const { route, navigate, closeMessage } = useRoute()
   const { page, account } = route
   const previousAccount=useRef(account)
@@ -97,41 +94,50 @@ export default function App() {
   const { selected, error: messageError, loading: messageLoading } = useRouteMessage(account, route.messageId)
   const setSelected = useCallback((message: EmailMessage | null) => message ? navigate({ page, account: message.account_id, messageId: message.id,filter:route.filter }) : closeMessage(), [page, navigate, closeMessage,route.filter])
 
-  const [categories, setCategories] = useState<Category[]>([])
+  const [categories, setCategories] = useState<Category[]>(() => lastMailboxSnapshot<Category[]>(`/api/category-mailbox/${account}/categories`) ?? [])
   const [localRevision, setLocalRevision] = useState(0)
   const [categoryRevision, setCategoryRevision] = useState(0)
-  const [categoriesLoaded, setCategoriesLoaded] = useState(false)
+  const [categoriesLoaded, setCategoriesLoaded] = useState(() => Boolean(lastMailboxSnapshot(`/api/category-mailbox/${account}/categories`)))
 
   const categorySnapshot=useRef<{account:AccountId;value:string}|null>(null)
   useEffect(() => {
     const controller = new AbortController()
-    if(categorySnapshot.current?.account!==account){setCategories([]);setCategoriesLoaded(false)}
+    if(categorySnapshot.current?.account!==account){const saved=lastMailboxSnapshot<Category[]>(`/api/category-mailbox/${account}/categories`);setCategories(saved??[]);setCategoriesLoaded(Boolean(saved))}
+    let pending=false
     async function refreshNavigation() {
-      if(document.hidden)return
+      if(document.hidden||pending)return
+      pending=true
       try {
-        const response=await fetch(`/api/category-mailbox/${account}/categories`,{signal:controller.signal})
-        if(!response.ok)throw new Error('Categories unavailable')
-        const catalog=await response.json() as Category[]
+        const catalog=await readLocal<Category[]>(`/api/category-mailbox/${account}/categories`,AbortSignal.any([controller.signal,AbortSignal.timeout(10000)]))
         if(controller.signal.aborted)return
         const value=JSON.stringify(catalog)
         if(categorySnapshot.current?.account===account&&categorySnapshot.current.value!==value)setLocalRevision(v=>v+1)
-        categorySnapshot.current={account,value};setCategories(catalog);setCategoriesLoaded(true)
+        if(categorySnapshot.current?.account!==account||categorySnapshot.current.value!==value){
+          categorySnapshot.current={account,value};setCategories(catalog)
+        }
+        setCategoriesLoaded(true)
       }catch{ /* Preserve usable navigation while the service reconnects. */ }
+      finally{pending=false}
     }
     void refreshNavigation()
     const timer=setInterval(()=>void refreshNavigation(),30000)
     return()=>{controller.abort();clearInterval(timer)}
-  },[page,account,categoryRevision])
+  },[account,categoryRevision])
 
-  const dynamicItems = categories.filter(category => (category.source === 'approved' || category.id === 'orders' || category.id === 'other') && !['bills', 'job_applications', 'university', 'promotions'].includes(category.id)).map(category => ({
+  const freshInbox=categories.some(c=>c.review_inbox)
+  const canonicalMode=categories.some(c=>c.kind==='root')
+  const rootOrder=['people','education','career','finance','shopping','security','promotions','notifications']
+  const visibleCategories=canonicalMode?categories.filter(c=>c.kind==='root'||c.id==='other').sort((a,b)=>rootOrder.indexOf(a.id)-rootOrder.indexOf(b.id)):categories
+  const dynamicItems = visibleCategories.filter(category => canonicalMode || (category.source === 'approved' || category.id === 'orders' || category.id === 'other') && !['bills', 'job_applications', 'university', 'promotions'].includes(category.id)).map(category => ({
     id: `category:${category.id}` as DynamicPage,
     title: category.name,
     icon: getCategoryIcon(category.icon_key),
     count: category.counts?.all,
+    kind:category.kind,
   }))
 
   const navigationItems = [
-    ...navigation.filter(item => item.id !== 'settings').map(item => {
+    ...navigation.filter(item => item.id !== 'settings'&&(!canonicalMode||!['bills','jobs','courses','promotions'].includes(item.id))).map(item => {
       const ids:Record<string,string>={bills:'bills',jobs:'job_applications',courses:'university',promotions:'promotions'}
       const category=categories.find(c=>c.id===ids[item.id])
       return category?{...item,title:category.name}:item
@@ -140,9 +146,8 @@ export default function App() {
     navigation.find(item => item.id === 'settings')!,
   ]
 
-  const [messages, setMessages] = useState<EmailMessage[]>([])
+  const [messages, setMessages] = useState<EmailMessage[]>(() => lastMailboxSnapshot<EmailMessage[]>(`/api/messages?account_id=${account}&limit=100`) ?? [])
   const [query, setQuery] = useState('')
-  const [menuOpen, setMenuOpen] = useState(false)
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [globalQuery, setGlobalQuery] = useState('')
   const [globalResults, setGlobalResults] = useState<EmailMessage[]>([])
@@ -150,6 +155,7 @@ export default function App() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [refreshKey, setRefreshKey] = useState(0)
+  const [proposalNoticeHost, setProposalNoticeHost] = useState<HTMLDivElement | null>(null)
   const [syncing, setSyncing] = useState(false)
   const [syncStatus, setSyncStatus] = useState('')
 
@@ -160,9 +166,10 @@ export default function App() {
     let active = true
 
     async function load() {
-      setLoading(true)
+      const saved=lastMailboxSnapshot<EmailMessage[]>(`/api/messages?account_id=${account}&limit=100`)
+      setLoading(!saved)
       setError('')
-      setMessages([])
+      setMessages(saved??[])
 
       try {
         const result = await emailApi.messages(account, controller.signal)
@@ -193,7 +200,6 @@ export default function App() {
       if (event.key === 'Escape') {
         setPaletteOpen(false)
         setSelected(null)
-        setMenuOpen(false)
       }
     }
 
@@ -201,12 +207,6 @@ export default function App() {
     return () => window.removeEventListener('keydown', handleKeyboard)
   }, [setSelected])
 
-  useEffect(() => {
-    if (!menuOpen) return
-    const previous = document.body.style.overflow
-    document.body.style.overflow = 'hidden'
-    return () => { document.body.style.overflow = previous }
-  }, [menuOpen])
 
   useEffect(() => {
     if (!paletteOpen) return
@@ -282,84 +282,26 @@ export default function App() {
   const handleAccountChange = (nextAccount: AccountId) => {
     void postLocal(`/api/chat/${account}/deactivate`,{}).then(()=>navigate({ page, account: nextAccount,filter:route.filter })).catch(()=>setSyncStatus('Could not expire pending chat approvals. Retry switching accounts.'))
   }
-  const handleLocalChange = () => setLocalRevision(value => value + 1)
-  const handleBatchChange = () => { setLocalRevision(value => value + 1); setCategoryRevision(value => value + 1) }
+  const handleLocalChange = () => { invalidateMailboxSnapshots(); setLocalRevision(value => value + 1) }
+  const handleBatchChange = () => { invalidateMailboxSnapshots(); setLocalRevision(value => value + 1); setCategoryRevision(value => value + 1) }
   const categoryId = page.startsWith('category:') ? page.slice('category:'.length) : ''
   const pageTitle = categories.find(category => category.id === categoryId)?.name ?? navigation.find(item => item.id === page)?.title ?? (page==='automatic-cleanup'?'Automatic Cleanup':'Mailbox')
 
   const openPage = (nextPage: Page) => {
     navigate({ page: nextPage, account })
-    setMenuOpen(false)
     setPaletteOpen(false)
   }
-
-  const animation = reduceMotion
-    ? { duration: 0 }
-    : { type: 'spring' as const, stiffness: 320, damping: 30 }
 
   return (
     <div className="v5-app">
 
-      <div className="v5-floating-doodles" aria-hidden="true" data-paused={!pageVisible}>
-        {[
-          ['✉️', 'd1'], ['📎', 'd2'], ['✏️', 'd3'],
-          ['🧾', 'd4'], ['📚', 'd5'], ['💼', 'd6'],
-          ['🎓', 'd7'], ['🔔', 'd8'], ['📩', 'd9'],
-          ['🗂️', 'd10'], ['📬', 'd11'], ['📌', 'd12'],
-        ].map(([symbol, name]) => (
-          <span key={name} className={`v5-doodle ${name}`}>
-            {symbol}
-          </span>
-        ))}
-      </div>
+      <FloatingDoodles/>
 
-      <AnimatePresence>
-        {menuOpen && (
-          <motion.button
-            className="v5-menu-backdrop"
-            aria-label="Close navigation"
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            onClick={() => setMenuOpen(false)}
-          />
-        )}
-      </AnimatePresence>
-
-      <motion.aside
-        className="v5-sidebar"
-        aria-hidden={!menuOpen}
-        inert={!menuOpen}
-        initial={false}
-        animate={{ x: menuOpen ? '0%' : '-100%' }}
-        transition={animation}
-      >
-        <div className="v5-brand">
-          <div className="v5-brand-icon"><Mail size={22} /></div>
-          <span>POSTMARK<span className="v5-brand-dot">.</span></span>
-        </div>
-
-        <SidebarNavigation key={account} items={navigationItems} page={page} onOpen={openPage} />
-
-        <button className="v5-collapse" onClick={() => setMenuOpen(false)}>
-          <XCircle size={19} />
-          <span>Close navigation</span>
-        </button>
-      </motion.aside>
+      <DockNavigation key={account} items={navigationItems} page={page} onOpen={openPage} />
 
       <main className="v5-main">
         <header className="v5-topbar">
           <div className="v5-location">
-            <motion.button
-              className="v5-menu-trigger"
-              onClick={() => setMenuOpen(true)}
-              aria-label="Open navigation"
-              aria-expanded={menuOpen}
-              whileHover={{ rotate: -5, scale: 1.07 }}
-              whileTap={{ scale: 0.9 }}
-            >
-              <Menu size={21} />
-            </motion.button>
             Workspace <ChevronRight size={14} /> <strong>{pageTitle}</strong>
           </div>
 
@@ -370,28 +312,27 @@ export default function App() {
               <kbd>Ctrl K</kbd>
             </motion.button>
 
-            <div className="v5-user-avatar">A</div>
+            <ProposalNotifications key={account} account={account} noticeHost={proposalNoticeHost} onOpen={()=>navigate({page:'categories',account})}/><div className="v5-user-avatar">A</div>
           </div>
         </header>
 
         <div className="v5-content">
-          <AnimatePresence mode="wait">
-            <motion.div
-              className="pm-page-stack"
-              key={page}
-              initial={reduceMotion ? false : { opacity: 0, y: 17 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={reduceMotion ? undefined : { opacity: 0, y: -9 }}
-              transition={{ duration: reduceMotion ? 0 : 0.25 }}
-            >
+          <div ref={setProposalNoticeHost} />
+          <AnimatePresence mode="popLayout" initial={false}>
+          <motion.div className="pm-page-stack" key={page}
+            initial={reduceMotion?false:{opacity:0,y:8}}
+            animate={{opacity:1,y:0}}
+            exit={reduceMotion?undefined:{opacity:0,pointerEvents:'none'}}
+            transition={{duration:reduceMotion?0:.16}}>
+
               <div className="v5-heading">
                 <div>
-                  <span className="v5-overline"></span>
+
                   <h1 tabIndex={-1}>{page === 'overview' ? 'Overview' : pageTitle}</h1>
-                  <p>{page === 'overview' ? '' : ''}</p>
+
                 </div>
 
-                <motion.button className="v5-refresh" onClick={() => { setRefreshKey(value=>value+1); setLocalRevision(value=>value+1); window.dispatchEvent(new Event('postmark:refresh')) }} disabled={loading || syncing} whileTap={{ scale: 0.94 }}>
+                <motion.button className="v5-refresh" aria-label="Refresh page" onClick={() => { setRefreshKey(value=>value+1); setLocalRevision(value=>value+1); window.dispatchEvent(new Event('postmark:refresh')) }} disabled={loading || syncing} whileTap={{ scale: 0.94 }}>
                   <RefreshCw size={17} className={loading || syncing ? 'v5-spinning' : ''} />
                   Refresh
                 </motion.button>
@@ -412,7 +353,6 @@ export default function App() {
                 </div>
               )}
 
-              {(page === 'overview'||page==='inbox') && <OrganizationPanel key={`overview-${account}`} compact account={account} onOpen={setSelected} onChanged={handleBatchChange}/>}
               {page === 'overview' && (
                 <div className="v5-collections">
                   {collections.map((item, index) => {
@@ -442,7 +382,7 @@ export default function App() {
                 </div>
               )}
 
-              {(page === 'overview' || page === 'inbox') ? (
+              {(page==='overview'||page==='inbox')&&freshInbox ? (<><div className="pm-live-heading"><strong>Fresh inbox review</strong><button className="v5-small-button" onClick={()=>openPage('categories')}>Suggested categories</button></div><LocalCategory key={`fresh-${account}`} account={account} categoryId="other" title="Inbox" initialState="all" onOpen={setSelected} onAccountChange={handleAccountChange} revision={localRevision+refreshKey} onChanged={handleBatchChange}/></>) : (page === 'overview' || page === 'inbox') ? (
                 <section className="v5-mail-section">
                   <CompactInsights key={account} account={account} messages={messages} onOpen={setSelected} />
 
@@ -483,7 +423,7 @@ export default function App() {
                     </div>
                   )}
                 </section>
-              ) : page === 'groups' ? (<OrganizationPanel key={`groups-${account}`} account={account} onOpen={setSelected} onChanged={handleBatchChange}/>) : page === 'ai-activity' ? (<Suspense fallback={<p role="status">Loading activity…</p>}><UsageDashboard key={account} account={account}/></Suspense>) : page === 'categories' ? (<><CategoryManagement key={account} account={account} onAccountChange={handleAccountChange} onCategoriesChanged={active => { setCategories(active); setCategoryRevision(value => value + 1) }} onOpen={id => openPage(`category:${id}`)} revision={localRevision + refreshKey} /></>) : page === 'chat' ? (<Chat key={`${account}-${refreshKey}`} account={account} onAccountChange={handleAccountChange} onOpen={setSelected} onChanged={handleBatchChange} />) : page === 'review' ? (<Review key={`${account}-${refreshKey}`} account={account} onAccountChange={handleAccountChange} onOpen={setSelected} onChanged={handleBatchChange} />) : page === 'subscriptions' ? (<Subscriptions key={`${account}-${refreshKey}`} account={account} onAccountChange={handleAccountChange} onOpen={setSelected} onChanged={handleBatchChange} />) : page === 'not-found' ? (<div className="v5-empty"><h2>Page unavailable</h2><p>This link is invalid or no longer available.</p><button className="v5-small-button" onClick={() => openPage('inbox')}>Open inbox</button></div>) : page === 'cleanup-review'||page==='trash'||page==='spam' ? (<Suspense fallback={<p role="status">Loading mail management…</p>}><MailManagementView view={page==='spam'?'spam':page==='trash'?'trash':route.filter??'eligible'} key={`${account}-${page}-${route.filter??"eligible"}-${refreshKey}`} account={account} onAccountChange={handleAccountChange} onOpen={setSelected} onChanged={handleBatchChange}/></Suspense>) : page==='automatic-cleanup' ? (<AutomaticCleanup key={`cleanup-${account}`} account={account} onAccountChange={handleAccountChange} onOpen={setSelected} onChanged={handleBatchChange}/>) : page === 'sync-history' ? (<SyncHistory/>) : page === 'settings' ? (
+              ) : page === 'organization'||page==='groups' ? (<OrganizationPage key={`organization-${account}`} account={account} onAccountChange={handleAccountChange} onOpen={setSelected} onChanged={handleBatchChange}/>) : page === 'ai-activity' ? (<Suspense fallback={<p role="status">Loading activity…</p>}><UsageDashboard key={account} account={account} onAccountChange={handleAccountChange}/></Suspense>) : page === 'categories' ? (<><CategoryManagement key={account} account={account} onAccountChange={handleAccountChange} onCategoriesChanged={active => { setCategories(active); setCategoryRevision(value => value + 1) }} onOpen={id => openPage(`category:${id}`)} revision={localRevision + refreshKey} /></>) : page === 'review' ? (<Review key={`${account}-${refreshKey}`} account={account} onAccountChange={handleAccountChange} onOpen={setSelected} onChanged={handleBatchChange} />) : page === 'subscriptions' ? (<Subscriptions key={`${account}-${refreshKey}`} account={account} onAccountChange={handleAccountChange} onOpen={setSelected} onChanged={handleBatchChange} />) : page === 'not-found' ? (<div className="v5-empty"><h2>Page unavailable</h2><p>This link is invalid or no longer available.</p><button className="v5-small-button" onClick={() => openPage('inbox')}>Open inbox</button></div>) : page === 'cleanup-review' ? (<Suspense fallback={<p role="status">Loading movements…</p>}><CleanDashboard key={account+':'+route.filter+':'+refreshKey} account={account} filter={route.filter} onAccountChange={handleAccountChange} onOpen={setSelected} onChanged={handleBatchChange}/></Suspense>) : page==='trash'||page==='spam' ? (<Suspense fallback={<p role="status">Loading mail management…</p>}><MailManagementView view={page==='spam'?'spam':page==='trash'?'trash':route.filter??'eligible'} key={`${account}-${page}-${route.filter??"eligible"}-${refreshKey}`} account={account} onAccountChange={handleAccountChange} onOpen={setSelected} onChanged={handleBatchChange}/></Suspense>) : page==='automatic-cleanup' ? (<AutomaticCleanup key={`cleanup-${account}`} account={account} onAccountChange={handleAccountChange} onOpen={setSelected} onChanged={handleBatchChange}/>) : page === 'settings' ? (
                 <Suspense fallback={<p role="status">Loading settings…</p>}><SettingsPage key={`settings-${account}`} account={account} onAccountChange={handleAccountChange} onOpen={setSelected} onChanged={handleBatchChange}/></Suspense>
               ) : page.startsWith('category:') && categoriesLoaded && !categories.some(category => category.id === categoryId) ? (<div className="v5-empty"><h2>Category unavailable</h2><p>This category was removed or has not been approved.</p><button className="v5-small-button" onClick={() => openPage('settings')}>Review categories in Settings</button></div>) : page.startsWith('category:') ? (
                 <DynamicCategory
@@ -518,7 +458,7 @@ export default function App() {
                   />
                 </div>
               )}
-            </motion.div>
+          </motion.div>
           </AnimatePresence>
         </div>
       </main>

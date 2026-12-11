@@ -1,7 +1,5 @@
 """Optional, explicitly invoked upgrade; preserves the read-only token file."""
 import argparse
-import os
-import tempfile
 from google.oauth2.credentials import Credentials
 from google.auth.transport.requests import Request
 from google_auth_oauthlib.flow import InstalledAppFlow
@@ -10,7 +8,7 @@ from email_agent.infrastructure.gmail.capabilities import MODIFY_SCOPE,DELETE_SC
 from email_agent.infrastructure.gmail.client import GmailClient
 
 
-def upgrade(root, account, permanent=False):
+def upgrade(root, account, permanent=False, *, open_browser=False):
     if account not in ("personal", "university"):
         raise ValueError("Unknown account")
     old_path = root / "tokens" / f"{account}.json"
@@ -20,20 +18,16 @@ def upgrade(root, account, permanent=False):
     if old.expired and old.refresh_token:
         old.refresh(Request())  # In memory only: preserve the original token file.
     expected = GmailClient(old).get_profile()["emailAddress"].casefold()
+    from email_agent.infrastructure.gmail.credential_file import revision,token_lock,atomic_write
+    target=old_path.with_name(f"{account}.{'delete' if permanent else 'modify'}.json")
+    expected_revision=revision(target)
     scope=DELETE_SCOPE if permanent else MODIFY_SCOPE
     flow = InstalledAppFlow.from_client_secrets_file(str(root / "credentials.json"), [scope])
-    new = flow.run_local_server(host="127.0.0.1", port=0, open_browser=False, prompt="consent", login_hint=expected)
+    new = flow.run_local_server(host="127.0.0.1", port=0, open_browser=open_browser, prompt="consent", login_hint=expected)
+    if not new.refresh_token:raise ValueError('Offline renewal was not granted; existing token unchanged')
     if not new.has_scopes([scope]) or GmailClient(new).get_profile()["emailAddress"].casefold() != expected:
         raise ValueError("Wrong Google account or scope; no token saved")
-    fd, temporary = tempfile.mkstemp(prefix=f"{account}.upgrade-", dir=old_path.parent)
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w") as handle:
-            handle.write(new.to_json())
-        os.replace(temporary, old_path.with_name(f"{account}.{'delete' if permanent else 'modify'}.json"))
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+    with token_lock(target):atomic_write(target,new.to_json(),expected_revision)
 
 
 def main():

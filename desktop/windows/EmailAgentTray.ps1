@@ -4,38 +4,42 @@ $script:base=Split-Path -Parent $MyInvocation.MyCommand.Path
 $script:account=if($ValidateOnly -or $ValidateLive){$ValidationAccount}else{'personal'}
 $script:exiting=$false
 $script:request=$null
-$script:aiRequest=$null
+$script:aiRequests=@{}
+$script:accountActivity=@{}
+$script:controlRequest=$null
+$script:modelNodes=@{}
+$script:modelKey=""
+$script:controlVersion=0
 $handler=New-Object System.Net.Http.HttpClientHandler
 $handler.UseProxy=$false
 $script:client=[System.Net.Http.HttpClient]::new($handler)
 $script:client.Timeout=[TimeSpan]::FromSeconds(20)
 $script:origin='http://127.0.0.1:8000'
 [xml]$xaml=@'
-<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="Postmark" Width="420" Height="610" ResizeMode="NoResize" WindowStartupLocation="CenterScreen" Background="#FAF9F6" FontFamily="Segoe UI" ShowInTaskbar="False">
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="Postmark" Width="390" SizeToContent="Height" MinHeight="440" MaxHeight="740" ResizeMode="NoResize" WindowStartupLocation="CenterScreen" Background="#FAF9F6" FontFamily="Segoe UI" ShowInTaskbar="False">
  <Window.Resources>
-  <Style TargetType="Button"><Setter Property="Padding" Value="12,10"/><Setter Property="Margin" Value="0,0,7,7"/><Setter Property="Background" Value="White"/><Setter Property="BorderBrush" Value="#171717"/><Setter Property="BorderThickness" Value="1"/><Setter Property="Cursor" Value="Hand"/><Setter Property="FontSize" Value="12"/><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button"><Border Name="ButtonFrame" CornerRadius="6" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" Padding="{TemplateBinding Padding}"><ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/></Border><ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="ButtonFrame" Property="Opacity" Value="0.82"/></Trigger><Trigger Property="IsEnabled" Value="False"><Setter TargetName="ButtonFrame" Property="Opacity" Value="0.45"/></Trigger></ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter></Style>
+  <Style TargetType="Button"><Setter Property="Padding" Value="12,8"/><Setter Property="Background" Value="#F5FFFFFF"/><Setter Property="BorderBrush" Value="#242321"/><Setter Property="BorderThickness" Value="1"/><Setter Property="Cursor" Value="Hand"/><Setter Property="FontSize" Value="12"/></Style>
   <Style TargetType="TextBlock"><Setter Property="Foreground" Value="#242321"/><Setter Property="TextWrapping" Value="Wrap"/></Style>
  </Window.Resources>
- <Grid Margin="22"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="16"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
- <StackPanel><TextBlock Text="Postmark" FontSize="27" FontWeight="Bold"/><ComboBox Name="Account" Height="32" SelectedIndex="0"><ComboBoxItem Content="Personal Gmail"/><ComboBoxItem Content="University Gmail"/></ComboBox></StackPanel>
- <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"><StackPanel>
- <Border Background="#E6FFFFFF" BorderBrush="#171717" BorderThickness="2" CornerRadius="13" Padding="14" Margin="0,0,4,8"><StackPanel>
- <TextBlock Name="AccountState" Text="● Account: unknown" FontSize="11" Foreground="#85817A" Margin="0,0,0,7"/><TextBlock Name="AIStatus" Text="Connecting…" FontSize="16" FontWeight="SemiBold"/><TextBlock Name="AIHint" Foreground="#777167" FontSize="12" Margin="0,4,0,10"/>
- <TextBlock Name="LastAI" Foreground="#777167" FontSize="11" Margin="0,8,0,2"/><TextBlock Name="EngineState" FontSize="11" Foreground="#777167" Margin="0,0,0,6"/><ProgressBar Name="OrganizationProgress" Height="8" Minimum="0" Maximum="100" Foreground="#52775F" Background="#E7E5DF" BorderThickness="0"><ProgressBar.Template><ControlTemplate TargetType="ProgressBar"><Grid Name="PART_Track" Background="{TemplateBinding Background}" ClipToBounds="True"><Border Name="PART_Indicator" HorizontalAlignment="Left" Background="{TemplateBinding Foreground}" CornerRadius="3"/></Grid></ControlTemplate></ProgressBar.Template></ProgressBar><TextBlock Name="ProgressCounts" FontSize="11" Foreground="#777167" Margin="0,5,0,9"/><Grid><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions><StackPanel><TextBlock Text="New inbox mail" Foreground="#777167" FontSize="11"/><TextBlock Name="NewMail" Text="—" FontSize="24" FontWeight="Bold"/></StackPanel><StackPanel Grid.Column="1"><TextBlock Text="Awaiting analysis" Foreground="#777167" FontSize="11"/><TextBlock Name="Awaiting" Text="—" FontSize="24" FontWeight="Bold"/></StackPanel></Grid>
- <Separator Margin="0,8,0,8"/><TextBlock Text="Older mail" FontWeight="SemiBold"/><TextBlock Name="SyncState" Text="Checking…" FontSize="12" Margin="0,5,0,4"/><TextBlock Name="Coverage" Foreground="#777167" FontSize="12"/><TextBlock Name="Cleanup" FontSize="12"/>
- </StackPanel></Border>
- </StackPanel></ScrollViewer>
- <StackPanel Grid.Row="3"><WrapPanel><Button Name="Inbox" Content="Open inbox" Background="#171717" Foreground="White"/><Button Name="Other" Content="View Other"/><Button Name="Review" Content="Needs Review"/><Button Name="Resume" Content="Resume sync" IsEnabled="False"/><Button Name="Providers" Content="AI settings"/><Button Name="History" Content="Sync &amp; History"/></WrapPanel>
- <TextBlock Name="LastRefresh" FontSize="10" Foreground="#85817A" Margin="0,2,0,4"/><TextBlock Name="Notice" FontSize="11" Foreground="#777167" Margin="0,2,0,4"/>
- </StackPanel>
- <DockPanel Grid.Row="4" Margin="0,6,0,0"><Button Name="Refresh" Content="Refresh"/><TextBlock Text="Closing this panel keeps workers running." FontSize="10" Foreground="#777167" VerticalAlignment="Center"/></DockPanel>
+ <Grid Margin="20"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="14"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+  <StackPanel><Grid Margin="0,0,0,9"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBlock Text="Postmark" FontSize="22" FontWeight="Bold"/><CheckBox Name="Pin" Grid.Column="1" Content="Pin" VerticalAlignment="Center" ToolTip="Keep this panel above other windows"/></Grid><ComboBox Name="Account" Height="30" SelectedIndex="0" AutomationProperties.Name="Email account"><ComboBoxItem Content="Personal Gmail"/><ComboBoxItem Content="University Gmail"/></ComboBox></StackPanel>
+  <Border Grid.Row="2" Background="#EFFFFFFF" BorderBrush="#242321" BorderThickness="1" CornerRadius="10" Padding="14" Margin="0,0,0,12"><StackPanel>
+   <TextBlock Text="Organized" FontSize="12" Foreground="#6D695F"/>
+   <Grid Margin="0,2,0,5"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBlock Name="Organized" Text="—" FontSize="29" FontWeight="SemiBold"/><TextBlock Name="Percentage" Grid.Column="1" Text="—" FontSize="18" VerticalAlignment="Center"/></Grid>
+   <ProgressBar Name="OrganizationProgress" Height="6" Minimum="0" Maximum="100" Foreground="#52775F" Background="#E7E5DF" BorderThickness="0"/>
+   <TextBlock Name="ProgressCounts" FontSize="10" Foreground="#777167" Margin="0,4,0,12"/>
+   <Grid><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions><StackPanel><TextBlock Text="Waiting for AI" FontSize="11" Foreground="#6D695F"/><TextBlock Name="Awaiting" Text="—" FontSize="22" FontWeight="SemiBold"/></StackPanel><StackPanel Grid.Column="1"><TextBlock Text="Remaining in Other" FontSize="11" Foreground="#6D695F"/><TextBlock Name="RemainingOther" Text="—" FontSize="22" FontWeight="SemiBold"/></StackPanel></Grid>
+   <Border BorderBrush="#DDD9D0" BorderThickness="0,1,0,0" Margin="0,10,0,0" Padding="0,9,0,0"><StackPanel><TextBlock Text="AI activity · All accounts" FontSize="10" Foreground="#777167" Margin="0,0,0,4"/><TextBlock Name="AIStatus" Text="Checking status…" FontSize="13" FontWeight="SemiBold"/><TextBlock Name="AIHint" FontSize="10" Foreground="#777167" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" Margin="0,3,0,0"/><ScrollViewer Name="ModelsScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" MaxHeight="230" Margin="0,5,0,0"><StackPanel Name="ActiveModels"/></ScrollViewer><TextBlock Name="LastAI" FontSize="10" Foreground="#777167" Margin="0,4,0,0"/></StackPanel></Border>
+  </StackPanel></Border>
+  <StackPanel Grid.Row="3"><Grid Margin="0,0,0,9"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="10"/><ColumnDefinition/></Grid.ColumnDefinitions><Button Name="ToggleAI" Content="Pause AI" IsEnabled="False" ToolTip="Stop new AI work for the selected account; current work finishes safely"/><Button Name="ToggleLocal" Grid.Column="2" Content="Pause local" IsEnabled="False" ToolTip="Pause Ollama for both accounts. Cloud work continues; current local work finishes safely."/></Grid><Grid><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="8"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><Button Name="OpenApp" Content="Open app" HorizontalAlignment="Left" Background="#242321" Foreground="White"/><Button Name="Refresh" Content="Refresh" Grid.Column="1"/><Button Name="HidePanel" Content="Hide" Grid.Column="3" ToolTip="Keep running in the system tray"/></Grid><TextBlock Name="Notice" FontSize="10" Foreground="#777167" Margin="0,4,0,0"/></StackPanel>
  </Grid>
 </Window>
 '@
 $reader=New-Object System.Xml.XmlNodeReader($xaml)
 $window=[Windows.Markup.XamlReader]::Load($reader)
 $nodes=@{}
-foreach($name in @('AccountState','EngineState','OrganizationProgress','ProgressCounts','LastRefresh','Account','AIStatus','AIHint','NewMail','Awaiting','SyncState','Coverage','LastAI','Cleanup','Inbox','Other','Review','Resume','Providers','History','Notice','Refresh')){$nodes[$name]=$window.FindName($name)}
+foreach($name in @('Account','Organized','Percentage','OrganizationProgress','ProgressCounts','Awaiting','RemainingOther','AIStatus','AIHint','LastAI','ActiveModels','ModelsScroll','ToggleAI','ToggleLocal','Pin','HidePanel','OpenApp','Refresh','Notice')){$nodes[$name]=$window.FindName($name)}
+$window.MaxHeight=[Math]::Min(740,[Windows.SystemParameters]::WorkArea.Height-30)
 $nodes.Account.SelectedIndex=if($script:account -eq 'university'){1}else{0}
 $iconPath=Join-Path $script:base 'email-agent.ico'
 if(Test-Path $iconPath){$window.Icon=[System.Windows.Media.Imaging.BitmapFrame]::Create([Uri]$iconPath)}
@@ -43,116 +47,202 @@ function Open-Postmark([string]$path){Start-Process ($script:origin+$path+'?acco
 function Refresh-Status {
  if($script:request -and -not $script:request.IsCompleted){return}
  $script:requestAccount=$script:account
+ $script:requestVersion=$script:controlVersion
  $script:request=$script:client.GetAsync($script:origin+'/api/control/'+$script:account)
 
 }
 function Render-Control($data){
- $script:currentActivity=$data.activity
  $script:lastRefresh=[DateTimeOffset]::Now
- $nodes.LastRefresh.Text=if($data.observed_at){'Verified '+[DateTimeOffset]::FromUnixTimeSeconds([long]$data.observed_at).ToLocalTime().ToString('HH:mm:ss')}else{'Refreshed '+$script:lastRefresh.ToString('HH:mm:ss')}
- $nodes.AccountState.Text='● Account: '+[string]$data.account_connection
- $nodes.AccountState.Foreground=if($data.account_connection -eq 'Connected'){'#52775F'}elseif($data.account_connection -eq 'Disconnected'){'#A75B57'}elseif($data.account_connection -eq 'Reconnecting'){'#AA8750'}else{'#85817A'}
  $p=$data.progress
- $nodes.OrganizationProgress.Value=if($p.total -gt 0){100.0*$p.organized/$p.total}else{0}
- $nodes.ProgressCounts.Text=('{0} organized / {1} known · {2} waiting' -f $p.organized,$p.total,($p.waiting_gmail+$p.waiting_ai))
- Render-AI $data.engine $data.activity $data.progress
- $nodes.NewMail.Text=[string]$data.new_mail
- $nodes.Awaiting.Text=[string]$data.awaiting_analysis
- $nodes.SyncState.Text=[string]$data.sync.state
- $nodes.Coverage.Text=('{0} bodies available · {1} remaining' -f $data.sync.bodies_available,$data.sync.bodies_remaining)
- $nodes.Cleanup.Text=('{0} cleanup candidates to review' -f $data.cleanup_candidates)
- $nodes.Resume.IsEnabled=-not $data.sync.enabled
- $nodes.Resume.Content=if($data.sync.running){'Syncing'}elseif($data.sync.enabled){'Sync queued'}else{'Resume sync'}
- if($data.stale){$nodes.Notice.Text='Showing last verified progress; retrying.'}elseif($nodes.Notice.Text -in @('Showing last verified progress; retrying.','Refresh delayed; showing last verified status.')){$nodes.Notice.Text=''}
- if($data.latest_classification){$time=[DateTimeOffset]::Parse($data.latest_classification.updated_at.Replace(' ','T')+'Z').ToLocalTime();$nodes.LastAI.Text='Latest AI classification: '+$time.ToString('dd MMM HH:mm')}else{$nodes.LastAI.Text='No successful AI classification yet.'}
+ $nodes.Organized.Text=('{0:N0}' -f [long]$p.organized)
+ $percent=if($p.total -gt 0){100.0*$p.organized/$p.total}else{0}
+ $nodes.Percentage.Text=('{0:N1}%' -f $percent)
+ $nodes.OrganizationProgress.Value=$percent
+ $nodes.ProgressCounts.Text=('{0:N0} discovered or indexed messages' -f [long]$p.total)
+ $nodes.Awaiting.Text=('{0:N0}' -f [long]$p.waiting_ai)
+ $nodes.RemainingOther.Text=if($null -ne $p.remaining_other){'{0:N0}' -f [long]$p.remaining_other}else{'—'}
+ $script:lastProgress=$p
+ $script:organizationEnabled=$data.engine.local_policy.enabled
+ $script:localEnabled=$data.engine.local_enabled
+ $nodes.ToggleAI.Content=if($script:organizationEnabled -eq $false){'Resume AI'}else{'Pause AI'}
+ $nodes.ToggleLocal.Content=if($script:localEnabled -eq $false){'Resume local'}else{'Pause local'}
+ $nodes.ToggleAI.IsEnabled=($null -ne $script:organizationEnabled -and -not $script:controlRequest)
+ $nodes.ToggleLocal.IsEnabled=($null -ne $script:localEnabled -and -not $script:controlRequest)
+ if($script:currentActivity -and $script:currentActivity.refreshed_at -gt $data.activity.refreshed_at){Render-AI $script:currentActivity}else{Render-AI $data.activity}
+ $nodes.Refresh.ToolTip='Last status refresh: '+$script:lastRefresh.ToString('HH:mm:ss')
+ $nodes.Notice.Text=if($data.stale){'Showing saved progress; retrying.'}else{''}
+ if($data.latest_verified_classification){$time=[DateTimeOffset]::Parse($data.latest_verified_classification.updated_at.Replace(' ','T')+'Z').ToLocalTime();$nodes.LastAI.Text='Last verified category: '+$time.ToString('dd MMM HH:mm')}else{$nodes.LastAI.Text='No verified classification recorded.'}
 }
-function Render-AI($ai,$activity,$progress){
- $nodes.EngineState.Text=('Local: {0} · Cloud routes: {1}' -f $ai.local,$ai.cloud_state)
- if($ai.local_throttled){$nodes.EngineState.Text+=' · Local queued: memory'}
- $active=@($activity.active | Where-Object {($_.lease_until -gt [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) -or (-not $_.lease_until -and $_.started_at -gt ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()-120))})
- $script:currentActivity=$activity
- if($active.Count -gt 0){
-  $r=$active[0];$elapsed=[TimeSpan]::FromSeconds([Math]::Max(0,[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()-$r.started_at))
-  $nodes.AIStatus.Text='● AI working'
-  $nodes.AIStatus.Foreground='#52775F'
-  if($script:dotState -ne 'active'){$pulse=New-Object Windows.Media.Animation.DoubleAnimation;$pulse.From=0.55;$pulse.To=1;$pulse.Duration=[Windows.Duration]::new([TimeSpan]::FromSeconds(1));$pulse.AutoReverse=$true;$pulse.RepeatBehavior=[Windows.Media.Animation.RepeatBehavior]::Forever;$nodes.AIStatus.BeginAnimation([Windows.UIElement]::OpacityProperty,$pulse);$script:dotState='active'}
-  $nodes.AIHint.Text=('{0} · {1} · {2:mm\:ss}' -f $r.provider,$r.model,$elapsed)
-  if($r.routing_reason){$nodes.AIHint.ToolTip=$r.routing_reason}
- }else{
-  if($script:dotState -eq 'active'){$nodes.AIStatus.BeginAnimation([Windows.UIElement]::OpacityProperty,$null);$script:dotState='idle'}
-  $nodes.AIStatus.Text=if($activity.state -in @('Disabled','Paused')){'● AI paused'}elseif($progress.waiting_ai -gt 0 -or $progress.waiting_gmail -gt 0){'● AI queued'}else{'● AI idle'}
-  $nodes.AIStatus.Foreground=if($activity.state -in @('Waiting','Queued','Waiting for capacity')){'#AA8750'}elseif($activity.state -eq 'Failed'){'#A75B57'}else{'#85817A'}
-  $nodes.AIHint.Text=('{0} waiting for AI · {1} completed last hour' -f $progress.waiting_ai,$activity.completed_1h)
+function Render-AI($activity,[string]$activityAccount=$script:account){
+ $now=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+ if($activity -and $activityAccount -in @('personal','university')){
+  $saved=$script:accountActivity[$activityAccount]
+  if(-not $saved -or [double]$activity.refreshed_at -ge [double]$saved.refreshed_at){$script:accountActivity[$activityAccount]=$activity}
  }
- if($activity.last_successful_inference){$nodes.AIStatus.ToolTip='Last successful inference: '+[DateTimeOffset]::FromUnixTimeSeconds([long]$activity.last_successful_inference).ToLocalTime().ToString('dd MMM HH:mm:ss')}
- $script:lastEngine=$ai;$script:lastProgress=$progress
+ $script:currentActivity=$script:accountActivity[$script:account]
+ # Activity is application-wide; counts and controls remain account-specific.
+ $active=@(foreach($scope in @('personal','university')){
+  $script:accountActivity[$scope].active | Where-Object {$_.account -eq $scope -and $_.lease_until -gt $now}
+ })
+ $key=(@($active | ForEach-Object {[string]$_.account+'|'+$_.id+'|'+$_.provider+'|'+$_.model+'|'+$_.task+'|'+$_.started_at}) -join ';')
+ if($key -ne $script:modelKey){
+  $nodes.ActiveModels.Children.Clear();$script:modelNodes=@{};$script:modelKey=$key
+  foreach($r in $active){
+   $row=New-Object Windows.Controls.Border;$row.Background='#EDF3ED';$row.CornerRadius=[Windows.CornerRadius]::new(6);$row.Padding=[Windows.Thickness]::new(8);$row.Margin=[Windows.Thickness]::new(0,0,0,5)
+   $stack=New-Object Windows.Controls.StackPanel
+   $title=New-Object Windows.Controls.TextBlock;$title.Text=([string]$r.provider+' · '+[string]$r.model);$title.FontSize=11;$title.FontWeight='SemiBold';$title.ToolTip=$title.Text
+   $detail=New-Object Windows.Controls.TextBlock;$detail.FontSize=10;$detail.Foreground='#667461';$detail.Margin=[Windows.Thickness]::new(0,3,0,0)
+   $stack.Children.Add($title)|Out-Null;$stack.Children.Add($detail)|Out-Null;$row.Child=$stack;$nodes.ActiveModels.Children.Add($row)|Out-Null
+   $id=[string]$r.account+'|'+$r.id+'|'+$r.provider+'|'+$r.model+'|'+$r.started_at;$script:modelNodes[$id]=$detail
+  }
+ }
+ foreach($r in $active){
+  $elapsed=[TimeSpan]::FromSeconds([Math]::Max(0,$now-$r.started_at));$duration=if($elapsed.TotalHours -ge 1){'{0:00}:{1:00}:{2:00}' -f [int][Math]::Floor($elapsed.TotalHours),$elapsed.Minutes,$elapsed.Seconds}else{'{0:00}:{1:00}' -f [int][Math]::Floor($elapsed.TotalMinutes),$elapsed.Seconds}
+  $id=[string]$r.account+'|'+$r.id+'|'+$r.provider+'|'+$r.model+'|'+$r.started_at;$accountName=if($r.account -eq 'university'){'University'}else{'Personal'};$script:modelNodes[$id].Text=($accountName+' · '+[string]$r.task+' · '+$duration)
+ }
+ $nodes.ModelsScroll.Visibility=if($active.Count){'Visible'}else{'Collapsed'}
+ if($active.Count -gt 0){
+  $nodes.AIStatus.Text='● Processing · '+$active.Count+' model'+$(if($active.Count -ne 1){'s'}else{''});$nodes.AIStatus.Foreground='#52775F'
+  $selectedActive=@($active|Where-Object {$_.account -eq $script:account})
+  $nodes.AIHint.Text=if($script:organizationEnabled -eq $false -and $selectedActive.Count){'Selected account paused · finishing current tasks'}elseif($script:organizationEnabled -eq $false){'Selected account paused · other account working'}elseif($script:localEnabled -eq $false -and @($active|Where-Object {$_.provider -eq 'ollama'}).Count){'Local paused · current task finishes safely'}else{''}
+  $nodes.AIHint.ToolTip=$null
+ }else{
+  $selectedActivity=$script:accountActivity[$script:account]
+  $state=[string]$selectedActivity.state
+  if($state -eq 'Processing'){$state=if($selectedActivity.queued -gt 0){'Waiting for provider'}else{'Idle'}}
+  if($state -notin @('Queued','Waiting for provider','Waiting for eligible model','No qualified model','Needs stronger evidence','Awaiting account permission','Waiting for budget','Waiting for email content','Rate limited','Memory constrained','Paused','Idle')){$state='Waiting for provider'}
+  $nodes.AIStatus.Text='● '+$state
+  $nodes.AIStatus.Foreground=if($state -in @('Queued','Waiting for provider','Waiting for eligible model','No qualified model','Needs stronger evidence','Awaiting account permission','Waiting for budget','Waiting for email content','Rate limited','Memory constrained')){'#AA8750'}else{'#85817A'}
+  $nodes.AIHint.Text='';$nodes.AIHint.ToolTip=$null
+ }
 }
 function Poll-Status {
- if($script:aiRequest -and $script:aiRequest.IsCompleted){
-  try{$response=$script:aiRequest.GetAwaiter().GetResult();$response.EnsureSuccessStatusCode()|Out-Null;$activity=$response.Content.ReadAsStringAsync().GetAwaiter().GetResult()|ConvertFrom-Json;if($script:aiAccount -eq $script:account -and $script:lastEngine){Render-AI $script:lastEngine $activity $script:lastProgress};$response.Dispose()}catch{}finally{$script:aiRequest=$null}
- }
- if($window.IsVisible -and -not $script:aiRequest -and ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()-[long]$script:activityTick) -ge 5){$script:activityTick=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds();$script:aiAccount=$script:account;$script:aiRequest=$script:client.GetAsync($script:origin+'/api/control/'+$script:account+'?activity_only=true')}
-
- if($script:currentActivity -and $script:lastEngine -and $script:lastProgress -and $script:elapsedTick -ne [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()){$script:elapsedTick=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds();Render-AI $script:lastEngine $script:currentActivity $script:lastProgress}
- if($script:request -and $script:request.IsCompleted){
-  try {
-   $response=$script:request.GetAwaiter().GetResult();$response.EnsureSuccessStatusCode()|Out-Null
-   $data=$response.Content.ReadAsStringAsync().GetAwaiter().GetResult()|ConvertFrom-Json
-   if($script:requestAccount -eq $script:account){
-    Render-Control $data
-   }
-   $response.Dispose()
-  } catch {$nodes.Notice.Text='Refresh delayed; showing last verified status.';$nodes.Resume.IsEnabled=$false}
-  finally {$script:request=$null;if($script:requestAccount -ne $script:account){Refresh-Status}}
- }
  if($script:controlRequest -and $script:controlRequest.IsCompleted){
-  try{$r=$script:controlRequest.GetAwaiter().GetResult();$r.EnsureSuccessStatusCode()|Out-Null;if($script:controlAccount -eq $script:account){$nodes.Notice.Text='Sync resumes through the existing worker.'};$r.Dispose()}catch{$nodes.Notice.Text='Could not resume. Open Sync & History to check.'}finally{$script:controlRequest=$null;Refresh-Status}
+  $response=$null
+  try{$response=$script:controlRequest.GetAwaiter().GetResult();$response.EnsureSuccessStatusCode()|Out-Null;$nodes.Notice.Text='Saved. Current work finishes safely.'}
+  catch{$nodes.Notice.Text='Control not confirmed; refreshing status.'}
+  finally{if($response){$response.Dispose()};$script:controlRequest=$null;$script:controlMessage.Dispose();$nodes.Account.IsEnabled=$true;$script:organizationEnabled=$null;$script:localEnabled=$null;$script:controlVersion++;Refresh-Status}
+ }
+ foreach($scope in @('personal','university')){
+  $pending=$script:aiRequests[$scope]
+  if($pending -and $pending.IsCompleted){
+   $response=$null
+   try{$response=$pending.GetAwaiter().GetResult();$response.EnsureSuccessStatusCode()|Out-Null;$activity=$response.Content.ReadAsStringAsync().GetAwaiter().GetResult()|ConvertFrom-Json;Render-AI $activity $scope}catch{}finally{if($response){$response.Dispose()};$script:aiRequests.Remove($scope)}
+  }
+ }
+ if($window.IsVisible -and ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()-[long]$script:activityTick) -ge 5){
+  $script:activityTick=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+  foreach($scope in @('personal','university')){if(-not $script:aiRequests[$scope]){$script:aiRequests[$scope]=$script:client.GetAsync($script:origin+'/api/control/'+$scope+'?activity_only=true')}}
+ }
+ if($window.IsVisible -and $script:accountActivity.Count -gt 0 -and $script:elapsedTick -ne [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()){$script:elapsedTick=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds();Render-AI $script:accountActivity[$script:account]}
+ if($script:request -and $script:request.IsCompleted){
+  $response=$null
+  try{$response=$script:request.GetAwaiter().GetResult();$response.EnsureSuccessStatusCode()|Out-Null;$data=$response.Content.ReadAsStringAsync().GetAwaiter().GetResult()|ConvertFrom-Json;if($script:requestAccount -eq $script:account -and $script:requestVersion -eq $script:controlVersion){Render-Control $data}}
+  catch{$nodes.Notice.Text='Refresh delayed; showing saved status.'}
+  finally{if($response){$response.Dispose()};$script:request=$null;if($script:requestAccount -ne $script:account -or $script:requestVersion -ne $script:controlVersion){Refresh-Status}}
  }
 }
-$nodes.Account.Add_SelectionChanged({$script:currentActivity=$null;$script:lastEngine=$null;$script:lastProgress=$null;$nodes.OrganizationProgress.Value=0;$nodes.AccountState.Text='● Account: unknown';$nodes.AccountState.Foreground='#85817A';$script:account=if($nodes.Account.SelectedIndex -eq 1){'university'}else{'personal'};foreach($name in @('NewMail','Awaiting','Coverage','LastAI','Cleanup')){$nodes[$name].Text='—'};$nodes.Resume.IsEnabled=$false;$nodes.AIStatus.Text='Checking account…';$nodes.AIHint.Text='';$nodes.SyncState.Text='Checking…';Refresh-Status})
-$nodes.Inbox.Add_Click({Open-Postmark '/inbox'})
-$nodes.Other.Add_Click({Open-Postmark '/categories/other'})
-$nodes.Review.Add_Click({Open-Postmark '/review'})
-$nodes.Providers.Add_Click({Open-Postmark '/settings'})
-$nodes.History.Add_Click({Open-Postmark '/sync-history'})
-$nodes.Refresh.Add_Click({Refresh-Status})
-$nodes.Resume.Add_Click({
- if($script:controlRequest){return}
- $nodes.Resume.IsEnabled=$false
- $message=New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Post,($script:origin+'/api/control/'+$script:account+'/sync'))
- $message.Headers.Add('X-Email-Agent-Action','message-management')
- $message.Content=New-Object System.Net.Http.StringContent('{"action":"resume"}',[Text.Encoding]::UTF8,'application/json')
- $script:controlAccount=$script:account
- $script:controlRequest=$script:client.SendAsync($message)
- $nodes.Notice.Text='Requesting resume…'
+$nodes.Account.Add_SelectionChanged({
+$script:organizationEnabled=$null;$script:localEnabled=$null;$nodes.ToggleAI.IsEnabled=$false;$nodes.ToggleLocal.IsEnabled=$false;$nodes.ActiveModels.Children.Clear();$script:modelNodes=@{};$script:modelKey='';$script:currentActivity=$null;$script:lastProgress=$null;$nodes.OrganizationProgress.Value=0
+ $script:account=if($nodes.Account.SelectedIndex -eq 1){'university'}else{'personal'}
+ foreach($name in @('Organized','Percentage','Awaiting','RemainingOther','LastAI','ProgressCounts')){$nodes[$name].Text='—'}
+ $nodes.AIStatus.Text='Checking status…';$nodes.AIStatus.Foreground='#85817A';$nodes.AIHint.Text='';$nodes.Notice.Text='';Render-AI $script:accountActivity[$script:account];Refresh-Status
 })
+$nodes.OpenApp.Add_Click({Open-Postmark '/groups'})
+$nodes.Refresh.Add_Click({Refresh-Status})
+$nodes.HidePanel.Add_Click({$window.Hide()})
+$nodes.Pin.Add_Checked({$window.Topmost=$true})
+$nodes.Pin.Add_Unchecked({$window.Topmost=$false})
+function Build-Control([string]$kind,[bool]$enabled){
+ $path=if($kind -eq 'local'){'/api/hybrid/'+$script:account+'/providers/ollama'}else{'/api/organizer/'+$script:account+'/local-policy'}
+ $payload=if($kind -eq 'local'){@{enabled=$enabled}}else{@{enabled=$enabled;approved=$enabled}}
+ $message=[System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Post,$script:origin+$path)
+ $message.Headers.Add('X-Email-Agent-Action','message-management');$message.Headers.Add('Origin',$script:origin)
+ $message.Content=[System.Net.Http.StringContent]::new(($payload|ConvertTo-Json -Compress),[Text.Encoding]::UTF8,'application/json')
+ return $message
+}
+function Start-Control([string]$kind){
+ if($script:controlRequest){return}
+ $current=if($kind -eq 'local'){$script:localEnabled}else{$script:organizationEnabled}
+ if($null -eq $current){return}
+ $script:controlMessage=Build-Control $kind (-not [bool]$current)
+ $nodes.ToggleAI.IsEnabled=$false;$nodes.ToggleLocal.IsEnabled=$false;$nodes.Account.IsEnabled=$false;$nodes.Notice.Text='Saving…'
+ $script:controlRequest=$script:client.SendAsync($script:controlMessage)
+}
+$nodes.ToggleAI.Add_Click({Start-Control 'account'})
+$nodes.ToggleLocal.Add_Click({Start-Control 'local'})
 if($ValidateOnly -or $ValidateLive){
  $ErrorActionPreference='Stop'
+ $fixture=[pscustomobject]@{progress=[pscustomobject]@{total=100;organized=40;waiting_ai=23;remaining_other=17};activity=[pscustomobject]@{active=@();state='Rate limited';queued=23};engine=[pscustomobject]@{local_policy=[pscustomobject]@{enabled=$true};local_enabled=$true};new_mail=999;awaiting_analysis=888;latest_verified_classification=$null;stale=$false}
+ Render-Control $fixture
+ if($nodes.Organized.Text -ne '40' -or $nodes.Percentage.Text -ne '40.0%' -or $nodes.Awaiting.Text -ne '23' -or $nodes.RemainingOther.Text -ne '17'){throw 'Panel mixed unrelated message populations'}
+ if($nodes.AIStatus.Text -ne '● Rate limited'){throw 'Rate limit lost'}
+ foreach($state in @('Paused','Idle','Memory constrained','Waiting for provider')){$fixture.activity.state=$state;Render-AI $fixture.activity;if($nodes.AIStatus.Text -ne ('● '+$state)){throw 'Incorrect waiting state'}}
+ $now=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+ $fixture.activity.active=@([pscustomobject]@{account=$script:account;provider='synthetic';model='fixture';started_at=$now-12;lease_until=$now+60});Render-AI $fixture.activity
+ if($nodes.AIStatus.Text -ne '● Processing · 1 model' -or @($script:modelNodes.Values)[0].Text -notlike '*00:12'){throw 'Active inference timing lost'}
+ $fixture.activity.active[0].lease_until=$now-1;Render-AI $fixture.activity
+ if($nodes.AIStatus.Text -like '● Processing*'){throw 'Expired lease remained active'}
+ $fixture.activity.active[0].lease_until=$now+60;$fixture.activity.active[0].account='different-account';Render-AI $fixture.activity
+ if($nodes.AIStatus.Text -like '● Processing*'){throw 'Other account leaked into active status'}
+ $otherAccount=if($script:account -eq 'personal'){'university'}else{'personal'}
+ $otherActivity=[pscustomobject]@{active=@([pscustomobject]@{id=42;account=$otherAccount;provider='zai';model='glm-4.5-flash';task='Analyzing mail and tags';started_at=$now-8;lease_until=$now+60});state='Processing';queued=1}
+ Render-AI $otherActivity $otherAccount
+ if($nodes.ActiveModels.Children.Count -ne 1 -or $nodes.AIStatus.Text -ne '● Processing · 1 model'){throw 'Activity in the other mailbox was hidden'}
+ $accountLabel=if($otherAccount -eq 'university'){'University'}else{'Personal'}
+ if(@($script:modelNodes.Values)[0].Text -notlike ($accountLabel+' · *')){throw 'Active model lost its mailbox label'}
+ $selectedEmpty=[pscustomobject]@{active=@();state='Queued';queued=23}
+ Render-AI $selectedEmpty $script:account
+ if($nodes.ActiveModels.Children.Count -ne 1){throw 'Selected-account refresh erased other mailbox activity'}
+ if($nodes.Organized.Text -ne '40' -or $nodes.Awaiting.Text -ne '23'){throw 'Cross-mailbox activity changed selected-account counts'}
+ $originalAccount=$script:account;$script:account=$otherAccount;Render-AI $otherActivity $otherAccount
+ if($nodes.ActiveModels.Children.Count -ne 1){throw 'Switching the selected mailbox hid current model activity'}
+ $script:account=$originalAccount;$script:accountActivity.Clear()
+ foreach($scope in @('personal','university')){
+  $sample=if($scope -eq $otherAccount){$otherActivity}else{$selectedEmpty}
+  $reply=[System.Net.Http.HttpResponseMessage]::new([System.Net.HttpStatusCode]::OK)
+  $reply.Content=[System.Net.Http.StringContent]::new(($sample|ConvertTo-Json -Depth 8))
+  $script:aiRequests[$scope]=[System.Threading.Tasks.Task]::FromResult($reply)
+ }
+ Poll-Status
+ if($nodes.ActiveModels.Children.Count -ne 1 -or $nodes.AIStatus.Text -ne '● Processing · 1 model'){throw 'Polling completion hid other-mailbox activity'}
+ $script:accountActivity.Clear()
+
+ $fixture.activity.active=@([pscustomobject]@{id=1;account=$script:account;provider='ollama';model='qwen3.5:4b';task='Classifying';started_at=$now-12;lease_until=$now+60},[pscustomobject]@{id=2;account=$script:account;provider='mistral';model='ministral-8b-latest';task='Classifying';started_at=$now-2;lease_until=$now+60},[pscustomobject]@{id=3;account=$script:account;provider='zai';model='glm-4.5-flash';task='Updating metadata';started_at=$now-1;lease_until=$now+60})
+ Render-AI $fixture.activity
+ if($nodes.ActiveModels.Children.Count -ne 3){throw 'Concurrent models were hidden'}
+ $row=$nodes.ActiveModels.Children[0];Render-AI $fixture.activity;if(-not [object]::ReferenceEquals($row,$nodes.ActiveModels.Children[0])){throw 'Unchanged model rows rebuilt every tick'}
+ foreach($kind in @('account','local')){$message=Build-Control $kind $false;try{$payload=$message.Content.ReadAsStringAsync().GetAwaiter().GetResult()|ConvertFrom-Json;if($payload.enabled -ne $false -or -not $message.Headers.Contains('X-Email-Agent-Action')){throw 'Unsafe control request'}}finally{$message.Dispose()}}
  if($ValidateLive){
   $data=$script:client.GetStringAsync($script:origin+'/api/control/'+$script:account).GetAwaiter().GetResult()|ConvertFrom-Json
   Render-Control $data
   $verifiedCounts=$nodes.ProgressCounts.Text
+  $otherData=$script:client.GetStringAsync($script:origin+'/api/control/'+$otherAccount+'?activity_only=true').GetAwaiter().GetResult()|ConvertFrom-Json
+  Render-AI $otherData $otherAccount
+  if($nodes.ProgressCounts.Text -ne $verifiedCounts){throw 'Other-mailbox live activity changed selected counts'}
   $failed=[System.Threading.Tasks.TaskCompletionSource[System.Net.Http.HttpResponseMessage]]::new()
   $failed.SetException([System.Net.Http.HttpRequestException]::new('Synthetic local refresh failure'))
-  $script:requestAccount=$script:account;$script:request=$failed.Task
+  $script:requestAccount=$script:account;$script:requestVersion=$script:controlVersion;$script:request=$failed.Task
   Poll-Status
   if($nodes.ProgressCounts.Text -ne $verifiedCounts){throw 'Transient failure discarded verified progress'}
   Refresh-Status;$script:request.GetAwaiter().GetResult()|Out-Null;Poll-Status
-  if($nodes.Notice.Text -eq 'Refresh delayed; showing last verified status.'){throw 'Refresh warning did not recover'}
+  if($nodes.Notice.Text -eq 'Refresh delayed; showing saved status.'){throw 'Refresh warning did not recover'}
 
  }
  $window.ShowActivated=$false;$window.Left=-10000;$window.Top=-10000
  $window.Show();$window.UpdateLayout();$window.Dispatcher.Invoke([Action]{},[Windows.Threading.DispatcherPriority]::Render);$root=$window.Content
+ if($nodes.LastAI.TranslatePoint([Windows.Point]::new(0,$nodes.LastAI.ActualHeight),$root).Y -ge $nodes.OpenApp.TranslatePoint([Windows.Point]::new(0,0),$root).Y){throw 'Classification timestamp overlaps controls'}
  $visual=New-Object Windows.Media.DrawingVisual
  $context=$visual.RenderOpen()
- $context.DrawRectangle($window.Background,$null,[Windows.Rect]::new(0,0,420,610))
+ $width=[int][Math]::Ceiling($window.ActualWidth);$height=[int][Math]::Ceiling($window.ActualHeight)
+ $context.DrawRectangle($window.Background,$null,[Windows.Rect]::new(0,0,$width,$height))
  $brush=New-Object Windows.Media.VisualBrush($root)
- $context.DrawRectangle($brush,$null,[Windows.Rect]::new(22,22,$root.ActualWidth,$root.ActualHeight))
+ $context.DrawRectangle($brush,$null,[Windows.Rect]::new(20,20,$root.ActualWidth,$root.ActualHeight))
  $context.Close()
- $image=New-Object Windows.Media.Imaging.RenderTargetBitmap(420,610,96,96,[Windows.Media.PixelFormats]::Pbgra32)
+ $image=New-Object Windows.Media.Imaging.RenderTargetBitmap($width,$height,96,96,[Windows.Media.PixelFormats]::Pbgra32)
  $image.Render($visual);$encoder=New-Object Windows.Media.Imaging.PngBitmapEncoder;$encoder.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($image))
  $file=[IO.File]::Create((Join-Path $script:base 'mini-preview.png'));try{$encoder.Save($file)}finally{$file.Dispose()}
- if($ValidateLive){Write-Output 'PASS native WPF rendered at420x610; same-window transient failure retained progress and real GET recovered; no AI/Gmail calls.'}else{Write-Output 'PASS native WPF XAML loaded and rendered at420x610; no HTTP/AI/Gmail calls.'}
+ if($ValidateLive){Write-Output 'PASS native WPF rendered compactly with concurrent models and native controls; same-window transient failure retained progress and real GET recovered; no AI/Gmail calls.'}else{Write-Output 'PASS native WPF XAML loaded and rendered compactly with concurrent models and native controls; no HTTP/AI/Gmail calls.'}
  $window.Close();$script:client.Dispose();exit
 }
 $created=$false
@@ -167,7 +257,7 @@ $show.Add_Click({$window.Show();$window.Activate();Refresh-Status})
 $tray.Add_MouseClick({if($_.Button -eq [System.Windows.Forms.MouseButtons]::Left){$window.Show();$window.Activate();Refresh-Status}})
 $exit.Add_Click({$script:exiting=$true;$window.Close();$app.Shutdown()})
 $window.Add_Closing({if(-not $script:exiting){$_.Cancel=$true;$window.Hide()}})
-$poll=New-Object Windows.Threading.DispatcherTimer;$poll.Interval=[TimeSpan]::FromMilliseconds(250);$poll.Add_Tick({Poll-Status});$poll.Start()
+$poll=New-Object Windows.Threading.DispatcherTimer;$poll.Interval=[TimeSpan]::FromSeconds(1);$poll.Add_Tick({Poll-Status});$poll.Start()
 $timer=New-Object Windows.Threading.DispatcherTimer;$timer.Interval=[TimeSpan]::FromSeconds(10);$timer.Add_Tick({if($window.IsVisible){Refresh-Status}});$timer.Start()
 $app=New-Object Windows.Application;$app.ShutdownMode=[Windows.ShutdownMode]::OnExplicitShutdown
 Refresh-Status

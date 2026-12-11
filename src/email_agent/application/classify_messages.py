@@ -76,6 +76,15 @@ class ClassifyMessages:
         message = self.messages.get(message.account_id, message.id) or message
         cached = getattr(self.assignments, 'cached_evidence', None)
         body = (cached(message.account_id, message.id) or '') if callable(cached) else ''
+        review=getattr(self.assignments,'active_review_id',lambda _:None)(message.account_id)
+        if review:
+            from email_agent.application import direct_review
+            frame=getattr(self.assignments,'current_semantic_evidence',lambda _:None)(message) or {}
+            target=direct_review.target(frame,self.registry.categories(message.account_id)) if frame.get('rebuild_id')==review else None
+            # Binding a pending label happens in the audited organizer, never a local rule.
+            if target!=frame.get('suggested_category_id'):target=None
+            self.assignments.put(MessageCategoryAssignment(message.account_id,message.id,target or 'other','automatic','classified' if target else 'needs_review','direct_model_review' if target else frame.get('primary_intent','Uncertain purpose') if frame.get('review_required') else 'Awaiting reviewed category decision',VERSION))
+            return
         category, status, reason = decide(message, body)
         automatic_allowed=getattr(self.assignments,'automatic_category_allowed',lambda account,category:True)
         current=self.assignments.message_details(message.account_id,message.id) or {}
@@ -93,7 +102,15 @@ class ClassifyMessages:
             category, reason = pattern, "approved_recurring_pattern"
         semantic_policy=getattr(self.assignments,'approved_semantic_policy',None)
         target=semantic_policy(message,body) if callable(semantic_policy) else None
-        if target and not (category in {'security','bills','orders','job_applications'} and category!=target and reason.startswith(('content_','explicit_submitted_application_'))):
+        equivalent=False
+        if target:
+            catalog=self.registry.categories(message.account_id)
+            if any(c.get('kind')=='root' for c in catalog):
+                from email_agent.domain.canonical_taxonomy import primary_id
+                parents={c['id']:c.get('parent_id') or primary_id(c['id']) for c in catalog}
+                equivalent=bool(parents.get(category) and parents.get(category)==parents.get(target))
+        active_ids={c['id'] for c in self.registry.categories(message.account_id)}
+        if target and target in active_ids and not (category in {'security','bills','orders','job_applications'} and category!=target and not equivalent and reason.startswith(('content_','explicit_submitted_application_'))):
             category,status,reason=target,'classified','approved_semantic_policy'
         complete=getattr(self.assignments,'has_complete_body',None)
         if category=='other' and callable(complete) and complete(message.account_id,message.id):
@@ -103,9 +120,9 @@ class ClassifyMessages:
             if len(matches)==1:
                 category,status,reason=matches[0],'classified','existing_semantic_category_purpose'
         # Repeated sync must retain a consented full-text interpretation when
-        # local evidence remains inconclusive. Changed evidence invalidates it.
+        # local evidence remains inconclusive, including tentative transaction matches. Changed evidence invalidates it.
         semantic_reader=getattr(self.assignments,'current_semantic_evidence',None)
-        frame=semantic_reader(message) if category=='other' and status=='needs_review' and callable(semantic_reader) else None
+        frame=semantic_reader(message) if status=='needs_review' and callable(semantic_reader) else None
         routine_threshold=getattr(self.assignments,'routine_semantic_threshold',lambda account:.9)(message.account_id)
         from email_agent.application.semantic_mail import validated_model_frame
         if frame and validated_model_frame(frame) and frame.get('understood') and not frame.get('analysis_reason') and frame.get('confidence',0)>=routine_threshold and frame.get('input_coverage',{}).get('body_complete'):
@@ -116,8 +133,16 @@ class ClassifyMessages:
                 category,status,reason=target,'classified','semantic_full_message_evidence'
             elif target=='other':
                 from email_agent.application.semantic_mail import supported_semantic_purpose
-                if supported_semantic_purpose(frame):status,reason='classified','semantic_full_message_evidence'
+                if supported_semantic_purpose(frame):category,status,reason='other','classified','semantic_full_message_evidence'
         category=self.registry.resolve(category)
+        current_catalog=self.registry.categories(message.account_id)
+        from email_agent.application.organization_decision import category_family,scope_conflict
+        if category_family(category,current_catalog)=='promotions':
+            frame=frame or (semantic_reader(message) if callable(semantic_reader) else None)
+        if frame and scope_conflict(frame,category,current_catalog):
+            category,status,reason='other','needs_review','Category scope conflicts with saved evidence'
+        if any(c.get('review_inbox') for c in current_catalog) and category not in {c['id'] for c in current_catalog}:
+            category,status,reason='other','needs_review','Awaiting a user-approved category for this purpose'
         self.assignments.put(MessageCategoryAssignment(message.account_id, message.id,
             category, "automatic", status, reason, VERSION))
         if hasattr(self.assignments, "update_attention"):

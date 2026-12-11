@@ -3,7 +3,7 @@ import json
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock,patch
 import test_hybrid_ai as fixture
 from email_agent.application.hybrid_ai import ModelCapability,InferenceResult,ModelRouter
 from email_agent.application.provider_qualification import ProviderQualification,request_data
@@ -27,6 +27,7 @@ class QualificationTests(unittest.TestCase):
             for m in data['messages']:
                 case=next(c for c in CASES if c['subject']==m['subject']);g=case['gold']
                 attrs=[]
+                if case.get('cluster'):attrs.extend([dict(key='category_name',value='Field research'),dict(key='category_scope',value='Field studies and expedition correspondence')])
                 if g.get('workflow'):attrs.append(dict(key='workflow_stage',value=g['workflow']))
                 if g.get('payment'):attrs.append(dict(key='payment_status',value=g['payment']))
                 if g['categories']==['job_applications']:attrs.append(dict(key='application_context',value='submitted'))
@@ -60,7 +61,7 @@ class QualificationTests(unittest.TestCase):
         quota.authorize_free_automation(['groq'],'Explicit user Free-only standing scope')
         for _ in range(25):self.assertTrue(quota.reserve('personal','hybrid:groq'))
         self.assertFalse(quota.reserve('personal','hybrid:openai'));self.assertFalse(quota.reserve('personal','chat-anything'))
-        self.assertEqual(quota.status()['used'],25)
+        self.assertEqual(quota.status()['total_requests'],25);self.assertEqual(quota.status()['exempt_requests'],25);self.assertEqual(quota.status()['used'],0)
     def test_receipt_category_alternative_requires_correct_independent_dimensions(self):
         case=next(c for c in CASES if c['id']=='receipt-en')
         raw=dict(category_id='orders',message_type='Receipt',status='paid',entity=None,sensitivities=['financial'],evidence=[dict(field='excerpt',quote='Total paid')],attributes=[])
@@ -112,10 +113,10 @@ class QualificationTests(unittest.TestCase):
         before=qualification_contract(CASES)
         with patch('email_agent.application.provider_qualification.ORGANIZATION_PLANNING','Changed typed planning contract'):
             self.assertNotEqual(qualification_contract(CASES),before)
-    def test_two_transient_connection_failures_advance_model_without_quota_rotation(self):
+    def test_two_transient_failures_do_not_expand_the_single_approved_model_pool(self):
         from email_agent.application.model_errors import ModelFailure
         from unittest.mock import patch
-        self.setup_engine();second=replace(self.cap,model='second-fixture');self.hybrid.register(second)
+        self.setup_engine();second=replace(self.cap,model='second-fixture');self.hybrid.register(second,__import__('time').time()+86400)
         self.adapter.discover.return_value.append(dict(model=second.model,context=64000,free=True))
         self.plan=self.q.preview(['groq']);self.q.approve(self.plan['id'],self.plan['gold_hash'],['groq'],20,True)
         self.engine.step();job=self.q.claim(self.q.runnable())
@@ -124,8 +125,8 @@ class QualificationTests(unittest.TestCase):
         import time
         with patch('email_agent.infrastructure.database.qualification_store.time.time',return_value=time.time()+1000):
             next_job=self.q.claim(self.q.runnable())
-        self.assertEqual(next_job['candidate'],1)
-        self.assertEqual(self.q.state(self.plan['id'])['providers'][0]['stage'],'testing')
+        self.assertIsNone(next_job)
+        with self.hybrid.connect() as db:self.assertEqual(db.execute("SELECT COUNT(*) FROM qualification_jobs WHERE model='second-fixture'").fetchone()[0],0)
     def test_mistral_provider_declared_aliases_pin_canonical_model_without_guessing(self):
         from email_agent.infrastructure.ai.hybrid_providers import OpenAICompatibleProvider
         p=OpenAICompatibleProvider('mistral','synthetic-test-key-never-used')
@@ -198,6 +199,32 @@ class QualificationTests(unittest.TestCase):
         self.q.fail_job(recovered,f,2)
         with self.hybrid.connect() as db:self.assertEqual(db.execute('SELECT status FROM qualification_jobs WHERE id=?',(job['id'],)).fetchone()[0],'failed')
         self.adapter.analyze.assert_not_called()
+
+    def test_http200_provider400_uses_existing_bounded_json_recovery(self):
+        from email_agent.application.model_errors import ModelFailure
+        self.setup_engine();self.q.approve(self.plan['id'],self.plan['gold_hash'],['groq'],20,False);self.engine.step()
+        plan=self.q.runnable();job=self.q.claim(plan)
+        failure=ModelFailure('provider_request_rejected','Grammar rejected',400,200)
+        failure.safe_context={'response_envelope':'http_200_error','reason_class':'schema_compatibility'}
+        self.q.fail_job(job,failure,1)
+        with self.hybrid.connect() as db:
+            row=db.execute('SELECT status,capability,attempts FROM qualification_jobs WHERE id=?',(job['id'],)).fetchone()
+            self.assertEqual(row['status'],'retry');self.assertEqual(row['attempts'],1)
+            self.assertEqual(json.loads(row['capability'])['output_mode'],'json_object')
+        self.assertEqual(self.q.state(plan['id'])['max_requests'],self.plan['max_requests'])
+
+    def test_retired_qualification_jobs_cannot_resume_after_restart(self):
+        self.setup_engine()
+        self.q.approve(self.plan['id'],self.plan['gold_hash'],['groq'],20,False);self.engine.step()
+        with self.hybrid.connect() as db:
+            db.execute("UPDATE qualification_jobs SET provider='openrouter' WHERE plan_id=?",(self.plan['id'],))
+            db.execute("UPDATE qualification_providers SET provider='openrouter' WHERE plan_id=?",(self.plan['id'],))
+        self.q.initialize();self.q.initialize()
+        with self.hybrid.connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM qualification_jobs WHERE provider='openrouter' AND status IN ('pending','retry')").fetchone()[0],0)
+            self.assertEqual(db.execute("SELECT reason FROM qualification_providers WHERE provider='openrouter'").fetchone()[0],'provider_retired')
+        with self.assertRaises(ValueError):self.q.preview(['openrouter'])
+        self.assertIsNone(self.q.claim(self.q.state(self.plan['id'])))
     def test_payment_facts_respect_negation_and_current_body_in_three_languages(self):
         from email_agent.application.payment_evidence import payment_state
         cases=[('Invoice','Payment of 100 USD is due Friday. This invoice has not been paid.','Payment due'),('Receipt','Total paid:29.90 USD. No further payment is due.','Paid'),('إيصال','تم دفع مبلغ29.90 دولار. لا توجد دفعة مستحقة.','Paid'),('فاتورة','يجب دفع100 دولار. لم يتم سداد هذه الفاتورة.','Payment due'),('חשבונית','החשבונית טרם שולמה. יש לשלם100 דולר.','Payment due'),('קבלה','סכום ששולם:29.90 דולר. אין צורך לשלם שוב.','Paid'),('Payment','If you have paid, keep the receipt.',None),('Payment','Total paid 100 USD. Balance due 20 USD.',None),('Payment','Not yet paid.\n> Previous: total paid 100 USD.','Payment due')]
@@ -207,19 +234,19 @@ class QualificationTests(unittest.TestCase):
         from email_agent.application.hybrid_group_organizer import HybridGroupOrganizer
         from email_agent.application.semantic_mail import local_frame,SEMANTIC_VERSION
         import time
-        for provider in ('gemini','groq','openrouter','cerebras','mistral','ollama'):
+        for provider in ('gemini','groq','mistral','ollama'):
             with self.subTest(provider=provider):
                 self.setUp();self.seed();self.store.local_policy('personal',True,True,'Explicit fixture organization')
                 for i in range(3):
                     id='personal-'+str(i);self.messages.record_search_content('personal',id,'Independent river field survey. Habitat sampling report from this expedition.',complete=True)
                     row=self.store.message_row('personal',id);frame=dict(local_frame(row),source='local',understood=True,analysis_reason=None,primary_intent='Field research',message_type='field_report',confidence=.99,evidence=[{'field':'excerpt','quote':'Habitat sampling report from this expedition.'}])
                     self.store.put_frame(row,frame,SEMANTIC_VERSION)
-                cap=fixture.HybridTests.cap(self,provider,.99,'typed-group-fixture')
+                cap=replace(fixture.HybridTests.cap(self,provider,.99,'typed-group-fixture'),task_quality={l:{'taxonomy':1,'document':1} for l in ('en','he','ar')});self.hybrid.register(cap,__import__('time').time()+86400)
                 cap=replace(cap,workflow_quality={'en':1,'he':1,'ar':1},task_quality={lang:{'taxonomy':1} for lang in ('en','he','ar')})
                 self.hybrid.register(cap,time.time()+86400)
                 adapter=Mock()
                 def answer(model,system,data,schema,**kwargs):
-                    return InferenceResult(json.dumps({'frames':[dict(id=m['id'],category_id=None,primary_intent='Field research',message_type='field_report',status=None,entity=None,sensitivities=['personal'],confidence=.99,evidence=[{'field':'excerpt','quote':'Habitat sampling report from this expedition.'}],attributes=[],related_ids=[]) for m in data['messages']],'changes':[dict(action='create',name='Habitat studies',sources=['other'],message_ids=[m['id'] for m in data['messages']],dimension='category',reason='Independent field reports document one coherent research purpose',icon_key=None if model.provider=='groq' else 'file-text')]}),model.provider,model.model,{},.01)
+                    return InferenceResult(json.dumps({'frames':[dict(id=m['id'],category_id=None,primary_intent='Field research',message_type='field_report',status=None,entity=None,sensitivities=['personal'],confidence=.99,evidence=[{'field':'excerpt','quote':'Habitat sampling report from this expedition.'}],attributes=[dict(key='category_name',value='Habitat studies'),dict(key='category_scope',value='Environmental surveys and research correspondence')],related_ids=[]) for m in data['messages']],'changes':[dict(action='create',name='Habitat studies',sources=['other'],message_ids=[m['id'] for m in data['messages']],dimension='category',reason='Independent field reports document one coherent research purpose',icon_key=None if model.provider=='groq' else 'file-text')]}),model.provider,model.model,{},.01)
                 adapter.analyze.side_effect=answer
                 engine=HybridGroupOrganizer(self.hybrid,self.engine,HybridInference(self.hybrid,lambda _:adapter),ClassificationQualityGate())
                 from unittest.mock import patch
@@ -242,7 +269,8 @@ class QualificationTests(unittest.TestCase):
         schema=compatible_schema({'type':['string','null'],'enum':['bills',None],'maxLength':40})
         self.assertEqual(schema['anyOf'][0],{'type':'string','enum':['bills'],'maxLength':40})
         self.assertEqual(schema['anyOf'][1],{'type':'null','enum':[None]})
-    def test_official_free_pool_extension_preserves_existing_jobs_and_excludes_paid(self):
+    @patch("email_agent.infrastructure.ai.free_catalog.time.time",return_value=0)
+    def test_official_free_pool_extension_preserves_existing_jobs_and_excludes_paid(self,_clock):
         self.setup_engine()
         from email_agent.infrastructure.ai.free_catalog import verified_free
         self.assertTrue(verified_free('gemini-3.8-flash'));self.assertFalse(verified_free('gemini-4-argon'))

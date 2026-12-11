@@ -2,7 +2,7 @@
 from typing import Callable,Protocol
 import json
 from email_agent.application.hybrid_ai import AIProvider,InferenceResult,ModelCapability,organization_schema
-from email_agent.application.semantic_mail import SYSTEM,SCHEMA,SEMANTIC_VERSION,digest,public_summary,local_frame,validate_batch
+from email_agent.application.semantic_mail import SYSTEM,TAXONOMY_SYSTEM,SCHEMA,SEMANTIC_VERSION,digest,public_summary,local_frame,validate_batch
 from email_agent.application.model_errors import ModelFailure,classify_error
 from email_agent.application.qualification_rubric import CATALOG,RUBRIC_VERSION,score_frame
 from email_agent.application.local_organization_agent import LocalOrganizationAgent,ORGANIZATION_PLANNING
@@ -10,7 +10,7 @@ from email_agent.application.local_organization_agent import LocalOrganizationAg
 
 class QualificationInferencePort(Protocol):
     def saved_result(self,account:str,model:ModelCapability,key:str)->InferenceResult|None: ...
-    def synthetic_scope(self,id:str,account:str,model:ModelCapability)->None: ...
+    def synthetic_scope(self,id:str,account:str,model:ModelCapability,output_bound:int=2048)->None: ...
     def reserve(self,account:str,model:ModelCapability,key:str,ids:list[str],input_bound:int,output_bound:int,synthetic_scope:str|None=None)->int: ...
     def finish(self,id:int,status:str,result:InferenceResult|None=None,error:ModelFailure|None=None)->None: ...
 
@@ -37,13 +37,13 @@ def request_data(cases):
         alias='m'+str(i);rows[alias]=row;summaries.append(public_summary(row,alias,'full'))
     data=dict(messages=summaries,catalog=CATALOG,organization_scope=dict(synthetic=True,mailbox_access=False,local_tools_only=True),local_organization=dict(tools=sorted(LocalOrganizationAgent.READS|LocalOrganizationAgent.WRITES),planning=ORGANIZATION_PLANNING))
     schema=organization_schema(data,SCHEMA)
-    bound=len((SYSTEM+json.dumps(data,ensure_ascii=False)+json.dumps(schema)).encode())+512
+    bound=len((TAXONOMY_SYSTEM+json.dumps(data,ensure_ascii=False)+json.dumps(schema)).encode())+512
     return rows,summaries,data,schema,bound
 
 
 def qualification_contract(cases):
     # Hash the exact supplied public catalog/data/schema, not merely version names.
-    return digest([SEMANTIC_VERSION,SYSTEM,SCHEMA,RUBRIC_VERSION,cases,[request_data(cases[i:i+3])[2:4] for i in range(0,len(cases),3)]])
+    return digest([SEMANTIC_VERSION,TAXONOMY_SYSTEM,SCHEMA,RUBRIC_VERSION,cases,[request_data(cases[i:i+3])[2:4] for i in range(0,len(cases),3)]])
 
 
 def evaluate_batch(cases,response):
@@ -56,7 +56,9 @@ def evaluate_batch(cases,response):
         terms=cases[0]['gold'].get('category_name_terms',[])
         taxonomy=any(c['action']=='create' and set(c['message_ids'])==set(rows) and any(t in c['name'].casefold() for t in terms) for c in changes)
     outcomes=[score_frame(case,original.get('m'+str(i),{}),'m'+str(i) in frames,[issue['code'] for issue in issues if issue.get('id') in (None,'m'+str(i))],source_texts=[summaries[i].get('sender_domain','')],new_category_plan=bool(taxonomy)) for i,case in enumerate(cases)]
-    if cluster:taxonomy=bool(taxonomy and all(o['category_correct'] and o['schema_valid'] and o['document_correct'] and o['evidence_grounded'] and o['protection_recalled'] and o['entity_grounded'] for o in outcomes))
+    from email_agent.application.taxonomy_fit import fit,concept
+    structural=fit(list(frames.values()),CATALOG) if cluster else None
+    if cluster:taxonomy=bool(taxonomy and structural and structural.get('target') is None and any(c['action']=='create' and concept(c['name'])==concept(structural['name']) for c in changes) and all(o['category_correct'] and o['schema_valid'] and o['document_correct'] and o['evidence_grounded'] and o['protection_recalled'] and o['entity_grounded'] for o in outcomes))
     return dict(outcomes=outcomes,seconds=response.seconds,usage=response.usage,taxonomy=taxonomy,language=cases[0]['language'],issues=[i['code'] for i in issues])
 
 
@@ -76,7 +78,7 @@ class ProviderQualification:
         if not job:return self.store.state(plan['id'])
         cap=ModelCapability(**job['capability']);cases=[self.cases[i] for i in job['case_indexes']]
         rows,summaries,data,schema,bound=request_data(cases)
-        if bound>16384 or bound+2048>cap.context:
+        if bound>16384 or bound+cap.output_limit>cap.context:
             self.store.fail_job(job,ModelFailure('context_exceeded','Complete synthetic input cannot fit; not clipped'),None);return dict(status='context_blocked')
         operation='qual:'+plan['id']+':'+str(job['id'])+':try:'+str(job['attempts'])
         attempt=None
@@ -85,12 +87,12 @@ class ProviderQualification:
             if saved:response=saved
             else:
                 self.store.admit(job,bound)
-                self.store.hybrid.synthetic_scope(operation,'personal',cap)
-                try:attempt=self.store.hybrid.reserve('personal',cap,operation,[],bound,2048,synthetic_scope=operation)
+                self.store.hybrid.synthetic_scope(operation,'personal',cap,output_bound=cap.output_limit)
+                try:attempt=self.store.hybrid.reserve('personal',cap,operation,[],bound,cap.output_limit,synthetic_scope=operation)
                 except ValueError as exc:
                     self.store.defer_job(job,str(exc));return dict(status='waiting',reason=str(exc))
                 self.store.bind(job,attempt)
-                response=self.providers(cap.provider).analyze(cap,SYSTEM,data,schema,timeout=75)
+                response=self.providers(cap.provider).analyze(cap,TAXONOMY_SYSTEM,data,schema,timeout=75)
                 self.store.hybrid.finish(attempt,'done',response)
             result=evaluate_batch(cases,response)
             self.store.finish_job(job,result,attempt);self.store.certify(plan,job)

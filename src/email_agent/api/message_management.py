@@ -57,11 +57,11 @@ def register_message_management_routes(app, messages, categories_path: Path):
     @app.get("/api/category-mailbox/{account_id}/{category_id}")
     def mailbox(account_id: str, category_id: str, state: str = "new",
                 search: str = Query("", max_length=200), sort: str = "newest",
-                offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100), section: str = Query('all',max_length=30)):
-        result=execute(service.mailbox, account_id, category_id, state, search, sort, offset, limit, section)
+                offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100), section: str = Query('all',max_length=50),workflow: str = Query('all',max_length=30),outcome: str = Query('all',max_length=80), document: str = Query('all',max_length=80), topic: str = Query('all',max_length=80)):
+        result=execute(service.mailbox, account_id, category_id, state, search, sort, offset, limit, section,workflow,outcome,document,topic)
         hybrid=getattr(app.state,'hybrid_store',None)
         if hybrid and category_id=='other':
-            result['processing']=hybrid.other_progress(account_id)
+            result['processing']=hybrid.other_progress(account_id,reconcile=False)
             statuses=hybrid.task_rows(account_id,[item['message_id'] for item in result['items']])
             for item in result['items']:item['processing']=statuses.get(item['message_id'])
         return result

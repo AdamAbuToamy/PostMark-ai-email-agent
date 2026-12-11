@@ -1,9 +1,9 @@
 import { useEffect, useState, useSyncExternalStore } from 'react'
 import type { AccountId, EmailMessage } from './api/emails'
-export type Page = 'groups' | 'ai-activity' | 'sync-history' | 'spam' | 'categories' | 'overview' | 'inbox' | 'bills' | 'jobs' | 'courses' | 'promotions' | 'settings' | 'chat' | 'review' | 'subscriptions' | 'not-found' | 'cleanup-review' | 'trash' | 'automatic-cleanup' | `category:${string}`
-export interface Route { page: Page; account: AccountId; messageId?: string; filter?:'eligible'|'protected'|'history' }
+export type Page = 'organization' | 'groups' | 'ai-activity' | 'sync-history' | 'spam' | 'categories' | 'overview' | 'inbox' | 'bills' | 'jobs' | 'courses' | 'promotions' | 'settings' | 'review' | 'subscriptions' | 'not-found' | 'cleanup-review' | 'trash' | 'automatic-cleanup' | `category:${string}`
+export interface Route { page: Page; account: AccountId; messageId?: string; filter?:'eligible'|'protected'|'needs_review'|'history' }
 const documentId=crypto.randomUUID()
-const paths: Record<string, Page> = {groups:'groups','ai-activity':'ai-activity', 'sync-history':'sync-history',spam:'spam', categories:'categories', 'cleanup-review':'cleanup-review',trash:'trash','automatic-cleanup':'automatic-cleanup', '': 'overview', overview: 'overview', inbox: 'inbox', bills: 'bills', jobs: 'jobs', courses: 'courses', promotions: 'promotions', settings: 'settings', chat: 'chat', review: 'review', subscriptions: 'subscriptions', orders: 'category:orders', security: 'category:security' }
+const paths: Record<string, Page> = {organization:'organization',groups:'organization','ai-activity':'ai-activity', 'sync-history':'ai-activity',spam:'spam', categories:'categories', 'cleanup-review':'cleanup-review',trash:'trash','automatic-cleanup':'automatic-cleanup', '': 'inbox', overview: 'inbox', inbox: 'inbox', bills: 'bills', jobs: 'jobs', courses: 'courses', promotions: 'promotions', settings: 'settings', review: 'review', subscriptions: 'subscriptions', orders: 'category:orders', security: 'category:security' }
 export function parseRoute(url: URL): Route {
   const account = url.searchParams.get('account') ?? 'personal'
   let path: string
@@ -11,7 +11,7 @@ export function parseRoute(url: URL): Route {
   const page = paths[path] ?? (path.startsWith('categories/') && /^[a-z][a-z0-9_]{1,49}$/.test(path.slice(11)) ? `category:${path.slice(11)}` as Page : 'not-found')
   const messageId = url.searchParams.get('message') ?? undefined
   if (!['personal', 'university'].includes(account) || (messageId && !/^[a-zA-Z0-9_-]{1,256}$/.test(messageId))) return { page: 'not-found', account: 'personal' }
-  return { page, account: account as AccountId, messageId, filter:['eligible','protected','history'].includes(url.searchParams.get('view')??'')?url.searchParams.get('view') as Route['filter']:undefined }
+  return { page, account: account as AccountId, messageId, filter:['eligible','protected','needs_review','history'].includes(url.searchParams.get('view')??'')?url.searchParams.get('view') as Route['filter']:undefined }
 }
 export function routeURL(route: Route) {
   const path = route.page.startsWith('category:') ? ['orders', 'security'].includes(route.page.slice(9)) ? route.page.slice(9) : `categories/${route.page.slice(9)}` : route.page === 'overview' ? '' : route.page

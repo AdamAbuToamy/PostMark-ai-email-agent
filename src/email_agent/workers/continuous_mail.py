@@ -3,8 +3,9 @@ import argparse
 from contextlib import ExitStack
 import json
 from pathlib import Path
+from email_agent.infrastructure.runtime_paths import project_root
 import time
-from email_agent.application.continuous_mail import ContinuousMail
+from email_agent.application.continuous_mail import ContinuousMail,MailboxAuthorizationRequired
 from email_agent.infrastructure.database.continuous_store import ContinuousStore,ReadBudgetExceeded
 from email_agent.infrastructure.database.message_repository import SQLiteMessageRepository
 from email_agent.infrastructure.database.sqlite_history_store import SQLiteHistoryStore
@@ -16,7 +17,7 @@ from email_agent.infrastructure.gmail.request_policy import sync_lock
 from email_agent.workers.fill_content import fill_lock
 from email_agent.intelligence import build_classifier
 
-ROOT=Path(__file__).resolve().parents[3]
+ROOT=project_root()
 
 
 def client(root,account,reserve):
@@ -97,6 +98,7 @@ def inventory(root,account,store,messages,history,run,pages=3):
             history.commit_observed_page(account,state['next_page_token'],cached,next_token,ids)
         with store.connect() as db:db.execute('DELETE FROM automation_inventory_retry WHERE account_id=?',(account,))
     except Exception as exc:
+        if isinstance(exc,MailboxAuthorizationRequired):raise
         code=getattr(getattr(exc,'resp',None),'status',None)
         with store.connect() as db:
             prior=db.execute('SELECT attempts FROM automation_inventory_retry WHERE account_id=?',(account,)).fetchone();attempt=(prior[0] if prior else 0)+1
@@ -116,15 +118,22 @@ def run(root=ROOT,accounts=('personal','university'),bodies=24,pages=3):
             if not store.enabled(account) and not store.sync_enabled(account):continue
             try:
                 with sync_lock(account,root/'data'):
-                    with store.connect() as db:db.execute('UPDATE automation_accounts SET last_error=NULL,wait_reason=NULL WHERE account_id=?',(account,))
+                    auth=GmailAuthenticator(root/'credentials.json',root/'tokens'/f'{account}.json')
+                    blocked=store.authorization_blocked(account,auth.token_revision())
+                    if not blocked:
+                        with store.connect() as db:db.execute('UPDATE automation_accounts SET last_error=NULL,wait_reason=NULL WHERE account_id=?',(account,))
                     run_id=store.begin_run(48)
                     history.import_legacy(account,root/'data/historical_sync.db')
                     if store.sync_enabled(account):store.sync_activity(account,'Discovering mail')
                     try:
-                        if store.sync_enabled(account):incremental(root,account,store,history,run_id)
+                        if store.sync_enabled(account) and not blocked:incremental(root,account,store,history,run_id)
+                    except MailboxAuthorizationRequired as exc:
+                        store.authorization_required(account,exc.revision);blocked=True
                     except Exception as exc:
                         with store.connect() as db:db.execute('UPDATE automation_accounts SET last_error=? WHERE account_id=?',('delta_'+type(exc).__name__,account))
-                    if store.sync_enabled(account):inventory(root,account,store,messages,history,run_id,pages)
+                    if store.sync_enabled(account) and not blocked:
+                        try:inventory(root,account,store,messages,history,run_id,pages)
+                        except MailboxAuthorizationRequired as exc:store.authorization_required(account,exc.revision)
                     readers=AccountReaders(root,account,store,run_id)
                     result[account]=ContinuousMail(store,messages,classifier,readers).step(account,24,bodies,100)
                     with store.connect() as db:db.execute('UPDATE automation_accounts SET last_run=CURRENT_TIMESTAMP WHERE account_id=?',(account,))
@@ -138,6 +147,12 @@ def run(root=ROOT,accounts=('personal','university'),bodies=24,pages=3):
         if not store.enabled(account):continue
         try:
             request=Request('http://127.0.0.1:8000/api/organizer/'+account+'/automation-step',data=b'{}',headers={'Content-Type':'application/json','X-Email-Agent-Action':'message-management'})
+            from email_agent.infrastructure.server_safety import server_mode
+            if server_mode():
+                import base64,os
+                password=Path(os.environ['EMAIL_AGENT_ADMIN_PASSWORD_FILE']).read_text(encoding='utf-8').strip()
+                value=base64.b64encode((os.environ.get('EMAIL_AGENT_ADMIN_USER','adam')+':'+password).encode()).decode()
+                request.add_header('Authorization','Basic '+value)
             with urlopen(request,timeout=100) as response:result.setdefault(account,{})['grouping']=json.load(response)
         except Exception as exc:result.setdefault(account,{})['grouping']={'error_kind':type(exc).__name__,'checkpoint_retained':True}
     return result

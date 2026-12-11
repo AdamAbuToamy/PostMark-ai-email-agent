@@ -35,7 +35,8 @@ class QuotaExhausted(ValueError):
 
 
 class ChatAssistant:
-    def __init__(self, chat, store: ChatPreferences, quota: AIQuota, model_factory, configured: bool, model_name="gemini-3.5-flash-lite", configuration=None):
+    def __init__(self, chat, store: ChatPreferences, quota: AIQuota, model_factory, configured: bool, model_name="gemini-3.5-flash-lite", configuration=None, hybrid_factory=None):
+        self.hybrid_factory=hybrid_factory
         self.configuration=configuration
         self._model_name=model_name
         self.chat,self.store,self.quota,self.models,self._configured=chat,store,quota,model_factory,configured
@@ -52,7 +53,7 @@ class ChatAssistant:
     def settings(self, account: str) -> dict:
         self.chat.management.validate_account(account)
         preferences=self.store.preferences(account)
-        return {**preferences,"configured":self.configured,"default_mode":"gemini" if self.configured and preferences["enabled"] and not preferences["developer_local"] else "local","usage":self.quota.status(),"model":self.model_name,"agent_limits":{"requests_per_turn":3,"tools_per_turn":4,"context_minutes":10},"connection":self.configuration.status(preferences) if self.configuration else None,"provider_limits":{"rpm":None,"tpm":None,"rpd":None,"verified":False,"source":"Check your active project/model in Google AI Studio; application UTC reset is independent"}}
+        return {**preferences,"hybrid": self.hybrid_factory is not None,"configured":self.configured,"default_mode":"hybrid" if self.hybrid_factory else "gemini" if self.configured and preferences["enabled"] and not preferences["developer_local"] else "local","usage":self.quota.status(),"model":self.model_name,"agent_limits":{"requests_per_turn":3,"tools_per_turn":4,"context_minutes":10},"connection":self.configuration.status(preferences) if self.configuration else None,"provider_limits":{"rpm":None,"tpm":None,"rpd":None,"verified":False,"source":"Check your active project/model in Google AI Studio; application UTC reset is independent"}}
 
     def history_preference(self, account, save_history):
         self.chat.management.validate_account(account)
@@ -132,8 +133,29 @@ class ChatAssistant:
         try:
             if tool_call is not None and mode!="local":
                 raise ValueError("Explicit developer tools require Local mode")
-            if mode=="local" or tool_call is None and deterministic_intent(text) or mode=="auto" and preferences["developer_local"]:
+            if mode=="local" or self.hybrid_factory is None and (tool_call is None and deterministic_intent(text) or mode=="auto" and preferences["developer_local"]):
                 result=self.chat.run(account,text,context,[tool_call] if tool_call else None)
+            elif self.hybrid_factory is not None and mode == "auto":
+                model = self.hybrid_factory(account)
+                model.active = lambda: self.store.request_active(account, request_id)
+                try:
+                    result = ToolAgent(self.chat, model, lambda: model, synthesize=True).run(
+                        account, text, context, history, model.active)
+                finally:
+                    model.close()
+                result.pop("cache_plan", None)
+                if not self.store.request_active(account, request_id):
+                    raise ValueError("Conversation changed; no further tools executed")
+                if not result.get("model_answer"):
+                    result["status"] = "failed"
+                    result["error"] = {"code": result.get("reason_code", "model_failed")}
+                    result["text"] = ""
+                result["processor"] = "hybrid" if result.get("status") != "failed" else "hybrid_failed"
+                result["model"] = model.model_name
+                result["routes"] = model.routes
+                result["agent_requests"] = len(model.routes)
+                self.store.chat(account, "user", {"text": text})
+                self.store.chat(account, "system" if result.get("status") == "failed" else "assistant", result)
             elif mode=="auto" and (not preferences["enabled"] or preferences.get("processing_consent") is False):
                 result=self.chat.reply(account,text,"Gemini isn’t connected yet. Open AI Settings to finish setup.","not_processed",ai_needed=True)
                 result["reason_code"]="missing_key" if not self.configured else "consent_required" if preferences.get("model_enabled") else "model_disabled"

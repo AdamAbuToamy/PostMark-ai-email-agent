@@ -1,3 +1,4 @@
+import {Inspector} from './Inspector'
 import {MarkUnsubscribed} from './MarkUnsubscribed'
 import {useState} from 'react'
 import type {ActionPreview} from '../api/actions'
@@ -36,5 +37,5 @@ export function SubscriptionCancellation({action,onChanged,onClose}:{action:Acti
  {['unsafe_destination','unsafe_navigation','scope_change_or_unsupported','no_safe_method'].includes(reason??'')&&<p>No safe unsubscribe page could be validated. Contact the sender directly.</p>}
  {manual&&<p role="status">Finish manually in your browser. Postmark cannot resume that session.</p>}{id&&['manual','challenge','pending'].includes(kind)&&<MarkUnsubscribed account={value.account_id} id={id} onChanged={()=>{onChanged();onClose()}}/>}
  {error&&<p role="alert">{error}</p>}
- <details className="v5-technical-details" onToggle={event=>{if(event.currentTarget.open)void readLocal(`/api/actions/${value.account_id}/${value.id}/audit`).then(setAudit).catch(()=>setAudit('Audit unavailable'))}}><summary>Technical Details</summary><pre>{JSON.stringify({action:value,audit},null,2)}</pre></details></section>
+ <Inspector className="v5-technical-details" onToggle={event=>{if(event.currentTarget.open)void readLocal(`/api/actions/${value.account_id}/${value.id}/audit`).then(setAudit).catch(()=>setAudit('Audit unavailable'))}}><summary>Technical Details</summary><pre>{JSON.stringify({action:value,audit},null,2)}</pre></Inspector></section>
 }

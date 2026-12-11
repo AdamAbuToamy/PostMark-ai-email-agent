@@ -22,7 +22,9 @@ class LocalOrganizationPort(Protocol):
     def proposals(self, account): ...
     def defer_proposal(self,account,id,reason): ...
     def catalog(self, account=None): ...
+    def model_catalog(self,account,*,include_observed=True): ...
     def message_row(self, account, id): ...
+    def tag_assignment_descends(self, account, plan, assignment) -> bool: ...
     def grouping_snapshot(self, account): ...
     def record_tool(self, account, tool, result): ...
     def reserve_local_action(self, account, proposal_id, fingerprint): ...
@@ -52,6 +54,15 @@ class LocalOrganizationAgent:
                        'scope':'local','external_effects':False} for name in sorted(self.READS|self.WRITES)}
 
     def _supported(self, account, plan):
+        if plan.get('action')=='merge' and getattr(self.store,'navigation_policy',lambda _:False)(account) is True:
+            return False  # Merging approved roots requires the user's decision.
+        from email_agent.domain.canonical_taxonomy import structural_change,automatic_section
+        internal=getattr(self.store,'canonical_mode',lambda:False)() and automatic_section(plan,self.store.section_parent_ids(account))
+        if not internal and plan.get('source') in ('verified_evidence','model_sections') and plan.get('publication_kind')=='section' and not plan.get('operations') and plan.get('assignments') and plan.get('parent_id') in self.store.section_parent_ids(account):
+            targets={a['target'] for a in plan['assignments']}
+            placements=[self.store.section_parent(account,target) for target in targets]
+            internal=bool(len(targets)==1 and all(p and p['kind']=='section' and p['state']=='published' and p['parent_id']==plan['parent_id'] for p in placements))
+        if getattr(self.store,'canonical_mode',lambda:False)() and structural_change(plan.get('operations',[])) and not internal:return False
         if plan['action']=='merge' and plan.get('source')=='maintenance':
             from email_agent.application.taxonomy_fit import equivalent_source
             retired=[op['id'] for op in plan['operations'] if op['kind']=='retire']
@@ -59,14 +70,58 @@ class LocalOrganizationAgent:
             return bool(len(retired)==1 and len(targets)==1 and plan.get('affected',0)<=50 and equivalent_source(retired[0],next(iter(targets)),self.store.catalog(account),self.store.grouping_snapshot(account)))
         if plan['action'] not in ('create','refine','rename_section','merge_sections'):return False
         if plan.get('affected',0)>50:return False
-        if any(a['before']['category_id']!='other' for a in plan.get('assignments',[])):return False
+        for assignment in plan.get('assignments',[]):
+            source=assignment['before']['category_id']
+            if source=='other':continue
+            if not internal:return False
+            placement=self.store.section_parent(account,source)
+            if source!=plan['parent_id'] and not (placement and placement['state']=='published' and placement['kind']=='section' and placement['parent_id']==plan['parent_id']):
+                from email_agent.application.section_layout import VERSION as LAYOUT_VERSION
+                from email_agent.domain.navigation import ancestry
+                layout=(plan.get('section_analysis') or {}).get('layout_repair')==LAYOUT_VERSION and plan.get('source')=='model_sections'
+                path=ancestry(source,self.store.model_catalog(account,include_observed=False)) if layout else []
+                if not (path and path[0]['id']==plan['parent_id'] and all(n.get('kind')=='section' for n in path[1:])):return False
         members=[self.store.message_row(account,id) for id in plan.get('evidence_fingerprints',{})]
         if not members:return False
         if any(not r or not r.get('content_complete') or r['decision']['source']=='manual' or r['input_fingerprint']!=row_fingerprint(r) for r in members):return False
         frames=[r.get('semantic') or {} for r in members]
-        if any(f.get('taxonomy_quality_verified') is False for f in frames):return False
-        if not supported_cluster_size(frames):return False
+        reuse=plan['action']=='create' and not plan['operations']
+        from email_agent.application.taxonomy_fit import grounded_reuse
+        documents=internal and plan.get('source')=='verified_evidence' and all(f.get('document_quality_verified') and f.get('quality_verified') and f.get('input_coverage',{}).get('body_complete') and any(e.get('field')=='excerpt' for e in f.get('evidence',[])) and (f.get('dimensions') or {}).get('primary_category')==plan['parent_id'] for f in frames)
+        if not documents and not (grounded_reuse(frames) if reuse or plan.get('source')=='model_sections' else supported_cluster_size(frames)):return False
         if any(not f.get('understood') or f.get('analysis_reason') or not f.get('evidence') for f in frames):return False
+        if documents:return bool(plan.get('policies'))
+        if internal and plan.get('source')=='model_sections':
+            analysis=plan.get('section_analysis') or {}
+            if (getattr(self.store,"fit_required",lambda _:False)(account) is True):
+                from email_agent.application.semantic_fit import scope_hash
+                node=dict(kind="section",name=plan["name"],purpose=plan["reason"])
+                if not all(self.store.fit_proof_valid(analysis.get("fit_proofs",{}).get(r["message_id"]),r,node) for r in members):
+                    return False
+            if getattr(self.store,'relationship_layout_enabled',lambda _:False)(account) is True:
+                from email_agent.application.section_structure import valid
+                from email_agent.domain.navigation import ancestry
+                catalog=self.store.model_catalog(account,include_observed=False)
+                path=ancestry(plan['parent_id'],catalog)
+                if reuse and analysis.get('membership_reuse') is True:
+                    # This is membership in an unchanged published definition,
+                    # not authority to create, widen or restructure any folder.
+                    targets={a['target'] for a in plan.get('assignments',[])}
+                    target=next((c for c in catalog if c['id'] in targets),None)
+                    if self.store.fit_required(account) is not True or len(targets)!=1 or not target:return False
+                    if target.get('kind')!='section' or target.get('parent_id')!=plan['parent_id']:return False
+                    if scope_hash(target)!=scope_hash(dict(kind='section',name=plan['name'],purpose=plan['reason'])):return False
+                    if not ancestry(target['id'],catalog):return False
+                    from email_agent.application.semantic_mail import digest
+                    from email_agent.application.section_planning import VERSION as SECTION_VERSION
+                    planning=getattr(self.store,'section_planning_catalog',lambda a:catalog)(account)
+                    parent=next((c for c in planning if c['id']==plan['parent_id']),None)
+                    siblings=[c for c in planning if c.get('kind')=='section' and c.get('parent_id')==plan['parent_id']]
+                    if analysis.get('context_revision')!=digest([SECTION_VERSION,parent,siblings]):return False
+                elif not valid(analysis.get('structure_proof'),dict(name=plan['name'],purpose=plan['reason']),path,members):return False
+            from email_agent.application.section_planning import VERSION as SECTION_VERSION
+            return bool(len(members)>=(3 if plan.get('operations') else 1) and analysis.get('version')==SECTION_VERSION
+                and analysis.get('reason') and analysis.get('model') and analysis.get('context_revision'))
         intents={f.get('primary_intent') for f in frames}
         if len(intents)!=1 or next(iter(intents)) in (None,'','unknown','Unknown','Message','message'):return False
         if plan['action']=='create' and not plan.get('policies'):return False
@@ -135,13 +190,16 @@ class LocalOrganizationAgent:
         if latest['status']!='applied' or not set(ids)<=catalog:raise ValueError('Persisted category publication failed')
         for a in plan['assignments']:
             row=self.store.message_row(account,a['message_id'])
-            if not row or row['decision']['category_id']!=a['target']:raise ValueError('Persisted message assignment failed')
+            if not row:raise ValueError('Persisted message assignment failed')
+            if row['decision']['category_id']!=a['target'] and not (plan.get('source')=='tag_pipeline' and row['decision']['category_id'] in catalog and self.store.tag_assignment_descends(account,plan,a)):
+                raise ValueError('Persisted message assignment failed')
         return dict(status='verified',proposal_id=proposal['id'],category_ids=ids,assigned=len(plan['assignments']))
 
     def step(self, account):
         if not self.store.local_policy(account)['enabled']:return dict(status='disabled',applied=0)
         results=[]
-        for p in self.store.proposals(account):
+        pending=self.store.pending_local_actions(account) if getattr(self.store,'canonical_mode',lambda:False)() else self.store.proposals(account)
+        for p in pending:
             if len(results)>=4:break
             if p['status']=='approved' and self.store.user_approved(account,p['id']):
                 try:
@@ -153,6 +211,8 @@ class LocalOrganizationAgent:
                     self.store.record_tool(account,'apply_approved_plan',dict(status='waiting' if isinstance(exc,PublicationBusy) else 'failed',proposal_id=p['id'],error=str(exc)[:180]))
                 continue
             if p['status'] not in ('suggested','approved'):continue
+            from email_agent.domain.canonical_taxonomy import structural_change,automatic_section
+            if getattr(self.store,'canonical_mode',lambda:False)() and structural_change(p['payload'].get('operations',[])) and not automatic_section(p['payload'],self.store.section_parent_ids(account)):continue
             if not self._supported(account,p['payload']):
                 if p['status']=='suggested' and p['payload']['action']=='create' and p['payload'].get('source')=='local':self.store.defer_proposal(account,p['id'],'Awaiting current complete grounded category evidence; message facets retained')
                 continue

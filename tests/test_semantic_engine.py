@@ -1,6 +1,7 @@
 """Behavioral contracts for bounded semantic analysis and atomic user approvals."""
 import json
 import sqlite3
+from contextlib import closing
 import unittest
 from unittest.mock import Mock
 from concurrent.futures import ThreadPoolExecutor
@@ -121,7 +122,7 @@ class SemanticEngineTests(product.ProductStoreTests):
 
     def test_stale_body_evidence_rolls_back(self):
         self.framed();p=self.propose()
-        with sqlite3.connect(self.path) as db:db.execute("UPDATE messages SET subject='Different evidence' WHERE message_id='personal-0'")
+        with closing(sqlite3.connect(self.path)) as db,db:db.execute("UPDATE messages SET subject='Different evidence' WHERE message_id='personal-0'")
         with self.assertRaises(ValueError):self.engine.decide('personal',p['id'],p['fingerprint'],True)
         self.assertFalse(any(c['name']=='Research' for c in self.store.catalog()))
 
@@ -210,10 +211,10 @@ class SemanticEngineTests(product.ProductStoreTests):
 
     def test_observed_facets_evolve_on_arrival_but_approved_labels_remain(self):
         from email_agent.application.semantic_mail import discover_facets
-        frames=[dict(status='Preparing',message_type='Field report',primary_intent='Research',attributes={}) for _ in range(2)]
+        frames=[dict(status='Preparing',message_type='Field report',primary_intent='Research',attributes={}) for _ in range(3)]
         original=discover_facets(frames)
         rows=[dict(message_id=str(i),semantic=frame) for i,frame in enumerate(frames)]
-        rows.extend(dict(message_id=str(i+2),semantic=dict(frames[0],status='Sampling')) for i in range(2))
+        rows.extend(dict(message_id=str(i+3),semantic=dict(frames[0],status='Sampling')) for i in range(3))
         self.assertEqual(set(semantic_sections(rows,original)['names'].values()),{'Preparing','Sampling'})
         approved=dict(original,source='user_approved',labels={'Preparing':'Planning'})
         self.assertIn('Planning',semantic_sections(rows,approved)['names'].values())

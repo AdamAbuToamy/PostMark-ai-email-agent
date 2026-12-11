@@ -59,7 +59,7 @@ class BulkMailTests(Base):
   with self.assertRaises(ValueError):self.service.preview('personal','trash',self.scope,['theirs'])
   p=self.service.preview('personal','trash',self.scope,['mine'])
   with self.assertRaises(LookupError):self.bs.get('university',p['id'])
-  with sqlite3.connect(self.messages.database_path) as db:db.execute("UPDATE message_category_assignments SET source='manual' WHERE message_id='mine'")
+  with sqlite3.connect(self.messages.database_path) as db:db.execute("UPDATE messages SET subject='Changed after preview' WHERE message_id='mine'")
   p=self.run_all(p);self.assertEqual(p['counts']['skipped'],1);self.assertEqual(self.calls,[])
  def test_permanent_deletion_requires_exact_confirmation_and_explicit_capability(self):
   self.add_fixture('trash',labels=('TRASH',));p=self.service.preview('personal','delete',{'view':'trash','search':''},['trash'])
@@ -116,3 +116,44 @@ class BulkMailTests(Base):
   foreign=Request({'type':'http','method':'POST','path':'/','client':('192.0.2.1',1),'headers':[(b'x-email-agent-action',b'message-management')]})
   with self.assertRaises(HTTPException) as denied:endpoints['/api/bulk-mail/{account}/preview']('personal',payload,foreign)
   self.assertEqual(denied.exception.status_code,403)
+
+ def test_manual_selection_ignores_advertising_and_retention_policy(self):
+  self.add_fixture('bill','bills',labels=('INBOX','IMPORTANT'))
+  with sqlite3.connect(self.messages.database_path) as db:db.execute("UPDATE message_category_assignments SET source='manual',status='needs_review' WHERE message_id='bill'")
+  p=self.service.preview('personal','trash',{**self.scope,'category':None},['bill'])
+  self.assertEqual(p['count'],1);self.assertEqual(p['excluded'],0);self.assertEqual(self.calls,[])
+  p=self.run_all(p);self.assertEqual(p['counts']['succeeded'],1);self.assertEqual(self.calls,[('trash','bill')])
+  self.assertEqual(self.assignments.message_details('personal','bill')['source'],'manual')
+
+ def test_manual_selection_survives_ai_classification_changes(self):
+  self.add_fixture('a');p=self.service.preview('personal','trash',self.scope,['a'])
+  with sqlite3.connect(self.messages.database_path) as db:db.execute("UPDATE message_category_assignments SET category_id='bills',status='needs_review' WHERE message_id='a'")
+  p=self.run_all(p);self.assertEqual(p['counts']['succeeded'],1)
+
+ def test_manual_all_matching_bypasses_cleanup_policy_without_expanding_scope(self):
+  self.add_fixture('a','bills');p=self.service.preview('personal','trash',{**self.scope,'category':None})
+  self.assertEqual(p['count'],1);self.add_fixture('later','bills')
+  p=self.run_all(p);self.assertEqual(p['counts']['succeeded'],1);self.assertNotIn(('trash','later'),self.calls)
+
+ def test_unresolved_write_still_blocks_manual_selection(self):
+  self.add_fixture('a');first=self.service.preview('personal','trash',self.scope,['a']);self.bs.mark(first['id'],'a','uncertain',{'write_attempted':True})
+  second=self.service.preview('personal','trash',self.scope,['a'])
+  self.assertEqual(second['count'],0);self.assertIn('Unresolved',second['items'][0]['reason']);self.assertEqual(self.calls,[])
+
+ def test_conflicting_operation_created_after_preview_prevents_another_write(self):
+  self.add_fixture('a');first=self.service.preview('personal','trash',self.scope,['a']);second=self.service.preview('personal','trash',self.scope,['a']);self.bs.mark(first['id'],'a','uncertain',{'write_attempted':True})
+  second=self.run_all(second);self.assertEqual(second['counts']['skipped'],1);self.assertEqual(self.calls,[])
+
+ def test_legacy_approved_preview_keeps_original_fingerprint_contract(self):
+  self.add_fixture('a');m,d,f,fingerprint=self.service.context('personal','a')
+  old=self.bs.create('personal','trash',{'kind':'selected','scope':self.scope},[dict(message_id='a',sender=m.sender,subject=m.subject,fingerprint=fingerprint,label_ids=list(m.label_ids))],[])
+  result=self.run_all(old);self.assertEqual(result['counts']['succeeded'],1)
+
+ def test_restore_preview_uses_only_committed_successes_and_requires_new_confirmation(self):
+  self.add_fixture('a');self.add_fixture('b');self.add_fixture('unrelated',labels=('TRASH',))
+  original=self.run_all(self.service.preview('personal','trash',self.scope,['a','b']))
+  before=list(self.calls);restore=self.service.restore_preview('personal',original['id'])
+  self.assertEqual(restore['count'],2);self.assertFalse(restore['approved']);self.assertEqual(self.calls,before)
+  with self.assertRaises(ValueError):self.service.step('personal',restore['id'])
+  result=self.run_all(restore);self.assertEqual(result['counts']['succeeded'],2);self.assertIn('TRASH',self.labels['unrelated'])
+  self.assertEqual(self.calls.count(('trash','a')),1);self.assertEqual(self.calls.count(('restore','a')),1)

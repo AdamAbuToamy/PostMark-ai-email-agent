@@ -1,5 +1,5 @@
 """Cross-process request pacing shared by every Gmail client in this install."""
-import fcntl
+from email_agent.infrastructure import file_lock as fcntl
 import json
 import random
 import time
@@ -9,7 +9,8 @@ from pathlib import Path
 
 from googleapiclient.errors import HttpError
 
-DATA = Path(__file__).resolve().parents[4] / "data"
+from email_agent.infrastructure.runtime_paths import project_root
+DATA = project_root() / "data"
 
 
 class SyncBusyError(RuntimeError):
@@ -30,6 +31,12 @@ def sync_lock(account_id: str, directory: Path = DATA):
             yield
         finally:
             fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+class GmailCooldownError(TimeoutError):
+    def __init__(self,retry_at):
+        super().__init__('Gmail quota cooldown active; operation remains queued')
+        self.retry_at=retry_at
 
 
 class RequestGate:
@@ -57,7 +64,7 @@ class RequestGate:
                 due = float(raw) if raw else 0
                 delay = max(0, due - self.clock())
                 if delay > 60:
-                    raise TimeoutError("Gmail quota cooldown active; retry later")
+                    raise GmailCooldownError(due)
                 self.sleep(delay)
                 self._store(handle, self.clock() + 0.7)
                 yield handle
