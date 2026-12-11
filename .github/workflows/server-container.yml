@@ -22,6 +22,13 @@ jobs:
       - run: npm ci --prefix browser --no-audit --no-fund
       - run: npx playwright install --with-deps chromium
         working-directory: browser
+      - name: Verify sandboxed Chromium can launch on this runner
+        working-directory: browser
+        run: >-
+          node --input-type=module -e
+          "import {chromium} from 'playwright';
+          const browser = await chromium.launch({headless:true,chromiumSandbox:true});
+          await browser.close();"
       - name: Complete synthetic Python regression suite
         env:
           PYTHONPATH: src:tests
