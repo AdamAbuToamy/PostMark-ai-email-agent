@@ -1,17 +1,21 @@
 import os
 from pathlib import Path
 from urllib.parse import urlsplit
+from .origins import exact_origin
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 STATE = Path(os.environ.get('PORTAL_STATE', '/state'))
-ORIGIN = os.environ.get('PORTAL_ORIGIN', 'http://adamserver').rstrip('/')
+ORIGIN, primary_host = exact_origin(os.environ.get('PORTAL_ORIGIN', 'http://adamserver'))
 parsed = urlsplit(ORIGIN)
 if (parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username
         or parsed.password or parsed.path or parsed.query or parsed.fragment):
     raise ValueError('PORTAL_ORIGIN must be one exact HTTP(S) origin')
 SECRET_KEY = (STATE / 'secret-key').read_text().strip()
 DEBUG = False
-ALLOWED_HOSTS = [parsed.hostname, '127.0.0.1', 'portal']
+ADDITIONAL_ORIGINS = tuple(exact_origin(v.strip())[0] for v in os.environ.get('PORTAL_ADDITIONAL_ORIGINS','').split(',') if v.strip())
+if any(urlsplit(v).scheme!=parsed.scheme for v in ADDITIONAL_ORIGINS):
+    raise ValueError('Portal aliases must use the primary origin scheme')
+ALLOWED_HOSTS = list(dict.fromkeys([primary_host, *(urlsplit(v).hostname for v in ADDITIONAL_ORIGINS), '127.0.0.1', 'portal']))
 INSTALLED_APPS = ['django.contrib.auth', 'django.contrib.contenttypes', 'django.contrib.sessions', 'portal']
 MIDDLEWARE = ['django.middleware.security.SecurityMiddleware', 'portal.middleware.PortalBoundaryMiddleware', 'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware', 'django.middleware.csrf.CsrfViewMiddleware',
@@ -33,7 +37,7 @@ SESSION_COOKIE_DOMAIN = None
 CSRF_COOKIE_HTTPONLY = True
 CSRF_COOKIE_SAMESITE = 'Strict'
 CSRF_COOKIE_SECURE = SESSION_COOKIE_SECURE
-CSRF_TRUSTED_ORIGINS = [ORIGIN]
+CSRF_TRUSTED_ORIGINS = [ORIGIN, *ADDITIONAL_ORIGINS]
 LOGIN_URL = '/login/'
 LOGIN_REDIRECT_URL = '/'
 LOGOUT_REDIRECT_URL = '/login/'
@@ -43,3 +47,4 @@ USE_TZ = True
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 BACKEND_SECRET = Path(os.environ.get('EMAIL_BACKEND_SECRET', '/run/secrets/email_backend'))
 BACKEND_USER = os.environ.get('EMAIL_BACKEND_USER', 'adam')
+MONITOR_DATABASE = Path(os.environ.get('PORTAL_MONITOR_DATABASE','/email-data/email_agent.db'))

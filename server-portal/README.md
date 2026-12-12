@@ -1,5 +1,9 @@
 # Private server portal: http://adamserver
 
+For the optional private LAN entry and existing Windows Tray in server-only mode,
+see [LAN_AND_MONITOR.md](LAN_AND_MONITOR.md). This preserves the deployed owner
+account and data; it does not repeat the initial cutover below.
+
 This supersedes the standalone Email Agent root/SSH-tunnel rollout. No purchased
 domain is needed. The short name uses Tailscale MagicDNS; every visiting phone
 or computer must be signed into the permitted tailnet and accept its DNS.

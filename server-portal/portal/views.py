@@ -8,6 +8,7 @@ from django.http import HttpResponse, JsonResponse
 from django.shortcuts import render
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_GET
+from .origins import mutation_origin_allowed
 
 
 class OwnerLogin(LoginView):
@@ -61,7 +62,7 @@ def verify(request):
     navigation = method in ('GET','HEAD') and request.headers.get('Sec-Fetch-Mode') == 'navigate' and request.headers.get('Sec-Fetch-Dest') == 'document'
     if request.headers.get('Sec-Fetch-Site') == 'cross-site' and not navigation:
         return HttpResponse(status=403)
-    if method not in ('GET', 'HEAD', 'OPTIONS') and request.headers.get('Origin') != settings.ORIGIN:
+    if method not in ('GET', 'HEAD', 'OPTIONS') and not mutation_origin_allowed(request,settings):
         return HttpResponse(status=403)
     response = HttpResponse(status=204)
     response['X-Backend-Authorization'] = backend_authorization()

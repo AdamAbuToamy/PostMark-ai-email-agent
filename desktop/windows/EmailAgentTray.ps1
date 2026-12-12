@@ -1,4 +1,4 @@
-﻿param([switch]$ValidateOnly,[switch]$ValidateLive,[ValidateSet('personal','university')][string]$ValidationAccount='personal')
+﻿param([switch]$ValidateOnly,[switch]$ValidateLive,[ValidateSet('personal','university')][string]$ValidationAccount='personal',[switch]$ServerMonitor,[switch]$ValidateMonitor,[switch]$ValidateMonitorLive)
 Add-Type -AssemblyName PresentationFramework,PresentationCore,WindowsBase,System.Windows.Forms,System.Drawing,System.Net.Http
 $script:base=Split-Path -Parent $MyInvocation.MyCommand.Path
 $script:account=if($ValidateOnly -or $ValidateLive){$ValidationAccount}else{'personal'}
@@ -15,6 +15,17 @@ $handler.UseProxy=$false
 $script:client=[System.Net.Http.HttpClient]::new($handler)
 $script:client.Timeout=[TimeSpan]::FromSeconds(20)
 $script:origin='http://127.0.0.1:8000'
+if($ServerMonitor -or $ValidateMonitor -or $ValidateMonitorLive){
+ $ServerMonitor=$true
+ Import-Module (Join-Path $script:base 'ServerMonitor.psm1') -Force
+ $config=Get-Content -LiteralPath (Join-Path $script:base 'monitor.json') -Raw|ConvertFrom-Json
+ $script:origin=[string]$config.origin
+ $script:portalOrigin=if($config.portal_origin){[string]$config.portal_origin}else{'http://adamserver'}
+ $null=Get-MonitorCredentialTarget $script:origin
+ $handler.AllowAutoRedirect=$false
+ $script:client.Timeout=[TimeSpan]::FromSeconds(5)
+ $script:monitorData=$null;$script:monitorFailed=$true
+}
 [xml]$xaml=@'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="Postmark" Width="390" SizeToContent="Height" MinHeight="440" MaxHeight="740" ResizeMode="NoResize" WindowStartupLocation="CenterScreen" Background="#FAF9F6" FontFamily="Segoe UI" ShowInTaskbar="False">
  <Window.Resources>
@@ -24,12 +35,12 @@ $script:origin='http://127.0.0.1:8000'
  <Grid Margin="20"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="14"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
   <StackPanel><Grid Margin="0,0,0,9"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBlock Text="Postmark" FontSize="22" FontWeight="Bold"/><CheckBox Name="Pin" Grid.Column="1" Content="Pin" VerticalAlignment="Center" ToolTip="Keep this panel above other windows"/></Grid><ComboBox Name="Account" Height="30" SelectedIndex="0" AutomationProperties.Name="Email account"><ComboBoxItem Content="Personal Gmail"/><ComboBoxItem Content="University Gmail"/></ComboBox></StackPanel>
   <Border Grid.Row="2" Background="#EFFFFFFF" BorderBrush="#242321" BorderThickness="1" CornerRadius="10" Padding="14" Margin="0,0,0,12"><StackPanel>
-   <TextBlock Text="Organized" FontSize="12" Foreground="#6D695F"/>
+   <StackPanel Name="ProgressSummary"><TextBlock Text="Organized" FontSize="12" Foreground="#6D695F"/>
    <Grid Margin="0,2,0,5"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBlock Name="Organized" Text="—" FontSize="29" FontWeight="SemiBold"/><TextBlock Name="Percentage" Grid.Column="1" Text="—" FontSize="18" VerticalAlignment="Center"/></Grid>
    <ProgressBar Name="OrganizationProgress" Height="6" Minimum="0" Maximum="100" Foreground="#52775F" Background="#E7E5DF" BorderThickness="0"/>
    <TextBlock Name="ProgressCounts" FontSize="10" Foreground="#777167" Margin="0,4,0,12"/>
    <Grid><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions><StackPanel><TextBlock Text="Waiting for AI" FontSize="11" Foreground="#6D695F"/><TextBlock Name="Awaiting" Text="—" FontSize="22" FontWeight="SemiBold"/></StackPanel><StackPanel Grid.Column="1"><TextBlock Text="Remaining in Other" FontSize="11" Foreground="#6D695F"/><TextBlock Name="RemainingOther" Text="—" FontSize="22" FontWeight="SemiBold"/></StackPanel></Grid>
-   <Border BorderBrush="#DDD9D0" BorderThickness="0,1,0,0" Margin="0,10,0,0" Padding="0,9,0,0"><StackPanel><TextBlock Text="AI activity · All accounts" FontSize="10" Foreground="#777167" Margin="0,0,0,4"/><TextBlock Name="AIStatus" Text="Checking status…" FontSize="13" FontWeight="SemiBold"/><TextBlock Name="AIHint" FontSize="10" Foreground="#777167" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" Margin="0,3,0,0"/><ScrollViewer Name="ModelsScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" MaxHeight="230" Margin="0,5,0,0"><StackPanel Name="ActiveModels"/></ScrollViewer><TextBlock Name="LastAI" FontSize="10" Foreground="#777167" Margin="0,4,0,0"/></StackPanel></Border>
+   </StackPanel><Border BorderBrush="#DDD9D0" BorderThickness="0,1,0,0" Margin="0,10,0,0" Padding="0,9,0,0"><StackPanel><TextBlock Text="AI activity · All accounts" FontSize="10" Foreground="#777167" Margin="0,0,0,4"/><TextBlock Name="AIStatus" Text="Checking status…" FontSize="13" FontWeight="SemiBold"/><TextBlock Name="AIHint" FontSize="10" Foreground="#777167" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" Margin="0,3,0,0"/><ScrollViewer Name="ModelsScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" MaxHeight="230" Margin="0,5,0,0"><StackPanel Name="ActiveModels"/></ScrollViewer><TextBlock Name="LastAI" FontSize="10" Foreground="#777167" Margin="0,4,0,0"/></StackPanel></Border>
   </StackPanel></Border>
   <StackPanel Grid.Row="3"><Grid Margin="0,0,0,9"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="10"/><ColumnDefinition/></Grid.ColumnDefinitions><Button Name="ToggleAI" Content="Pause AI" IsEnabled="False" ToolTip="Stop new AI work for the selected account; current work finishes safely"/><Button Name="ToggleLocal" Grid.Column="2" Content="Pause local" IsEnabled="False" ToolTip="Pause Ollama for both accounts. Cloud work continues; current local work finishes safely."/></Grid><Grid><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="8"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><Button Name="OpenApp" Content="Open app" HorizontalAlignment="Left" Background="#242321" Foreground="White"/><Button Name="Refresh" Content="Refresh" Grid.Column="1"/><Button Name="HidePanel" Content="Hide" Grid.Column="3" ToolTip="Keep running in the system tray"/></Grid><TextBlock Name="Notice" FontSize="10" Foreground="#777167" Margin="0,4,0,0"/></StackPanel>
  </Grid>
@@ -38,13 +49,52 @@ $script:origin='http://127.0.0.1:8000'
 $reader=New-Object System.Xml.XmlNodeReader($xaml)
 $window=[Windows.Markup.XamlReader]::Load($reader)
 $nodes=@{}
-foreach($name in @('Account','Organized','Percentage','OrganizationProgress','ProgressCounts','Awaiting','RemainingOther','AIStatus','AIHint','LastAI','ActiveModels','ModelsScroll','ToggleAI','ToggleLocal','Pin','HidePanel','OpenApp','Refresh','Notice')){$nodes[$name]=$window.FindName($name)}
+foreach($name in @('Account','Organized','Percentage','OrganizationProgress','ProgressCounts','Awaiting','RemainingOther','AIStatus','AIHint','LastAI','ActiveModels','ModelsScroll','ToggleAI','ToggleLocal','Pin','HidePanel','OpenApp','Refresh','Notice','ProgressSummary')){$nodes[$name]=$window.FindName($name)}
 $window.MaxHeight=[Math]::Min(740,[Windows.SystemParameters]::WorkArea.Height-30)
 $nodes.Account.SelectedIndex=if($script:account -eq 'university'){1}else{0}
 $iconPath=Join-Path $script:base 'email-agent.ico'
 if(Test-Path $iconPath){$window.Icon=[System.Windows.Media.Imaging.BitmapFrame]::Create([Uri]$iconPath)}
-function Open-Postmark([string]$path){Start-Process ($script:origin+$path+'?account='+$script:account)}
+function Open-Postmark([string]$path){
+ if($ServerMonitor){Start-Process ($script:portalOrigin+'/apps/email-agent'+$path+'?account='+$script:account)}else{Start-Process ($script:origin+$path+'?account='+$script:account)}
+}
+function Render-Monitor {
+ $view=Get-MonitorView $script:monitorData $script:monitorFailed
+ $script:accountActivity.Clear()
+ foreach($scope in @('personal','university')){
+  $runs=@($view.active|Where-Object {$_.account -eq $scope}|ForEach-Object {[pscustomobject]@{id=0;account=$_.account;provider=$_.provider;model=$_.model;started_at=$_.started_at;lease_until=$_.lease_until;task='Model request'}})
+  Render-AI ([pscustomobject]@{active=$runs;state='Idle';queued=0;refreshed_at=([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())}) $scope
+ }
+ $nodes.AIStatus.Text='● '+(Get-Culture).TextInfo.ToTitleCase($view.state)
+ $nodes.AIStatus.Foreground=if($view.state -eq 'running'){'#52775F'}elseif($view.state -eq 'unreachable'){'#AA8750'}else{'#85817A'}
+ $nodes.AIHint.Text='Read-only server monitor'
+ $nodes.LastAI.Text=if($script:lastRefresh){'Last successful refresh: '+$script:lastRefresh.ToString('dd MMM HH:mm:ss')}else{'No successful status refresh yet'}
+ $nodes.Notice.Text=if($view.state -eq 'unreachable'){'Status unavailable; retrying. Old model activity is hidden.'}else{''}
+ if($tray){$tray.Text='Postmark · '+$view.state}
+}
+function Poll-Monitor {
+ if($script:request -and $script:request.IsCompleted){
+  $response=$null
+  try {
+   $response=$script:request.GetAwaiter().GetResult();$response.EnsureSuccessStatusCode()|Out-Null
+   $script:monitorData=$response.Content.ReadAsStringAsync().GetAwaiter().GetResult()|ConvertFrom-Json
+   $script:monitorFailed=(Get-MonitorView $script:monitorData).state -eq 'unreachable'
+   if(-not $script:monitorFailed){$script:lastRefresh=[DateTimeOffset]::Now}
+  }catch{$script:monitorFailed=$true}finally{if($response){$response.Dispose()};if($script:monitorMessage){$script:monitorMessage.Dispose();$script:monitorMessage=$null};$script:request=$null}
+ }
+ Render-Monitor
+ if(-not $script:request -and ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()-[long]$script:monitorTick) -ge 5){$script:monitorTick=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds();Refresh-Status}
+}
 function Refresh-Status {
+ if($ServerMonitor){
+  if($script:request){return}
+  $script:monitorTick=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+  try {
+   $message=[System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get,$script:origin+'/monitor/status')
+   $message.Headers.Authorization=[System.Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer',(Get-MonitorCredential $script:origin))
+   $script:monitorMessage=$message;$script:request=$script:client.SendAsync($message)
+  }catch{$script:monitorFailed=$true;Render-Monitor}
+  return
+ }
  if($script:request -and -not $script:request.IsCompleted){return}
  $script:requestAccount=$script:account
  $script:requestVersion=$script:controlVersion
@@ -117,6 +167,7 @@ function Render-AI($activity,[string]$activityAccount=$script:account){
  }
 }
 function Poll-Status {
+ if($ServerMonitor){Poll-Monitor;return}
  if($script:controlRequest -and $script:controlRequest.IsCompleted){
   $response=$null
   try{$response=$script:controlRequest.GetAwaiter().GetResult();$response.EnsureSuccessStatusCode()|Out-Null;$nodes.Notice.Text='Saved. Current work finishes safely.'}
@@ -162,6 +213,7 @@ function Build-Control([string]$kind,[bool]$enabled){
  return $message
 }
 function Start-Control([string]$kind){
+ if($ServerMonitor){throw 'Server monitor is read-only'}
  if($script:controlRequest){return}
  $current=if($kind -eq 'local'){$script:localEnabled}else{$script:organizationEnabled}
  if($null -eq $current){return}
@@ -171,6 +223,42 @@ function Start-Control([string]$kind){
 }
 $nodes.ToggleAI.Add_Click({Start-Control 'account'})
 $nodes.ToggleLocal.Add_Click({Start-Control 'local'})
+if($ServerMonitor){
+ $nodes.ProgressSummary.Visibility='Collapsed';$nodes.Account.Visibility='Collapsed'
+ $nodes.ToggleAI.Visibility='Collapsed';$nodes.ToggleLocal.Visibility='Collapsed'
+ $window.MinHeight=260;$window.Title='Postmark · Server monitor'
+}
+if($ValidateMonitor -or $ValidateMonitorLive){
+ $ErrorActionPreference='Stop'
+ $now=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+ $script:monitorData=[pscustomobject]@{observed_at=$now;state='running';active=@([pscustomobject]@{account='personal';provider='fixture';model='synthetic';started_at=$now-2;lease_until=$now+60})};$script:monitorFailed=$false
+ Render-Monitor
+ if($nodes.AIStatus.Text -ne '● Running' -or $nodes.ActiveModels.Children.Count -ne 1){throw 'Current model missing'}
+ $script:lastRefresh=[DateTimeOffset]::Now;$saved=$nodes.LastAI.Text
+ $script:monitorFailed=$true;Render-Monitor
+ if($nodes.AIStatus.Text -ne '● Unreachable' -or $nodes.ActiveModels.Children.Count){throw 'Old model represented as live during outage'}
+ $script:monitorData.state='idle';$script:monitorData.active=@();$script:monitorFailed=$false;Render-Monitor
+ if($nodes.AIStatus.Text -ne '● Idle'){throw 'Recovery state wrong'}
+ if($ValidateMonitorLive){
+  Refresh-Status;$null=$script:request.GetAwaiter().GetResult();Poll-Monitor
+  if($script:monitorFailed -or -not $script:lastRefresh){throw 'Actual server status failed'}
+  Write-Output ('PASS live server state: '+$nodes.AIStatus.Text)
+  $successful=$script:lastRefresh
+  $healthyClient=$script:client
+  $offlineHandler=[System.Net.Http.HttpClientHandler]::new();$offlineHandler.UseProxy=$true;$offlineHandler.Proxy=[System.Net.WebProxy]::new('http://127.0.0.1:9');$offlineHandler.AllowAutoRedirect=$false
+  $script:client=[System.Net.Http.HttpClient]::new($offlineHandler);$script:client.Timeout=[TimeSpan]::FromSeconds(3)
+  try {
+   Refresh-Status;try{$null=$script:request.GetAwaiter().GetResult()}catch{};Poll-Monitor
+   if($nodes.AIStatus.Text -ne '● Unreachable' -or $nodes.ActiveModels.Children.Count -or $script:lastRefresh -ne $successful){throw 'Network outage showed stale live status'}
+  }finally{$script:client.Dispose();$script:client=$healthyClient}
+  Refresh-Status;$null=$script:request.GetAwaiter().GetResult();Poll-Monitor
+  if($script:monitorFailed -or $script:lastRefresh -le $successful){throw 'Actual server recovery failed'}
+  Write-Output 'PASS actual Windows HTTP failure in isolated monitor client and recovery to real server; network adapters unchanged.'
+ }
+ $script:client.Dispose();$window.Close()
+ Write-Output 'PASS existing WPF Tray: read-only server mode, current models, outage hides stale activity, recovery and last refresh.'
+ exit
+}
 if($ValidateOnly -or $ValidateLive){
  $ErrorActionPreference='Stop'
  $fixture=[pscustomobject]@{progress=[pscustomobject]@{total=100;organized=40;waiting_ai=23;remaining_other=17};activity=[pscustomobject]@{active=@();state='Rate limited';queued=23};engine=[pscustomobject]@{local_policy=[pscustomobject]@{enabled=$true};local_enabled=$true};new_mail=999;awaiting_analysis=888;latest_verified_classification=$null;stale=$false}

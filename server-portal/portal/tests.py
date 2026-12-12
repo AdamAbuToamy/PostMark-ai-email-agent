@@ -117,3 +117,9 @@ class CentralAuthenticationTests(TestCase):
             module.prepare(target,email)
         self.assertEqual((target/'keep.txt').read_text(),'preserve')
         self.assertEqual(list(target.iterdir()),[target/'keep.txt'])
+
+    def test_approved_lan_alias_requires_its_own_exact_origin(self):
+        self.login()
+        with override_settings(ALLOWED_HOSTS=['testserver','192.168.10.97'],ADDITIONAL_ORIGINS=['http://192.168.10.97']):
+            self.assertEqual(self.client.get('/auth/verify',HTTP_HOST='192.168.10.97',HTTP_X_PORTAL_METHOD='POST',HTTP_ORIGIN='http://192.168.10.97').status_code,204)
+            self.assertEqual(self.client.get('/auth/verify',HTTP_HOST='192.168.10.97',HTTP_X_PORTAL_METHOD='POST',HTTP_ORIGIN='http://testserver').status_code,403)

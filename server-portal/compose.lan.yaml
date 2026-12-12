@@ -1,0 +1,20 @@
+services:
+  lan-gateway:
+    image: nginxinc/nginx-unprivileged:1.28-alpine
+    restart: unless-stopped
+    ports: ["${PORTAL_LAN_ADDRESS:?Set the server LAN IPv4 address}:80:8080"]
+    volumes: ["./lan-nginx.conf:/etc/nginx/nginx.conf:ro"]
+    networks: [edge]
+    read_only: true
+    tmpfs: ["/tmp:size=16m,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 48m
+    cpus: 0.25
+    pids_limit: 32
+    healthcheck:
+      test: [CMD, wget, -q, "--header=Host: adamserver", -O, /dev/null, "http://127.0.0.1:8080/gateway-health"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+    logging: {driver: json-file, options: {max-size: 5m, max-file: '2'}}

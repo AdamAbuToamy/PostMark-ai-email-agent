@@ -1,0 +1,4 @@
+services:
+  portal:
+    volumes:
+      - ${EMAIL_PROJECT}/storage/data:/email-data:ro
