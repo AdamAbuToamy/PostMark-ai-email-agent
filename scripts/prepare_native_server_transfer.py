@@ -22,6 +22,63 @@ from email_agent.infrastructure.private_files import make_private
 from email_agent.infrastructure.runtime_credentials import materialize_provider_environment
 
 
+def pause_admission(root, operation):
+    """Stop the scheduler, then drain work via existing account controls.
+
+    Pausing the host alone does not cancel any backend/Gmail/model process.
+    The saved flags are restored only after all processing has stopped.
+    """
+    import psutil
+    import sqlite3
+    from contextlib import closing
+    state_path = root / '.runtime' / (operation + '.drain.json')
+    if state_path.exists():
+        state = json.loads(state_path.read_text(encoding='utf-8'))
+    else:
+        hosts = []
+        launcher = str(root / 'scripts/run_native.py')
+        for p in psutil.process_iter(['pid', 'cmdline']):
+            command = p.info['cmdline'] or []
+            if launcher in command and '--root' in command and str(root) in command:
+                hosts.append(p)
+        parent_ids = {p.ppid() for p in hosts}
+        schedulers = [p for p in hosts if p.pid not in parent_ids]
+        if len(schedulers) != 1:
+            raise RuntimeError('Cannot identify the unique native scheduler')
+        scheduler = schedulers[0]
+        with closing(sqlite3.connect((root / 'data/email_agent.db').as_uri() + '?mode=ro', uri=True)) as db:
+            flags = db.execute('SELECT account_id,enabled,sync_enabled FROM automation_accounts ORDER BY account_id').fetchall()
+        if {row[0] for row in flags} != {'personal', 'university'}:
+            raise RuntimeError('Unexpected donor accounts; admission unchanged')
+        state = {'operation': operation, 'scheduler_pid': scheduler.pid,
+                 'scheduler_started': scheduler.create_time(), 'flags': flags}
+        state_path.write_text(json.dumps(state), encoding='utf-8')
+        make_private(state_path)
+    scheduler = psutil.Process(state['scheduler_pid'])
+    if scheduler.create_time() != state['scheduler_started']:
+        raise RuntimeError('Scheduler PID identity changed')
+    if scheduler.status() != psutil.STATUS_STOPPED:
+        scheduler.suspend()
+    # The host otherwise keeps scheduling new sync work while its backend is
+    # alive: the old migration-ready check applied only at backend startup.
+    with closing(sqlite3.connect(root / 'data/email_agent.db', timeout=90)) as db, db:
+        db.execute('BEGIN IMMEDIATE')
+        for account, _, _ in state['flags']:
+            db.execute('UPDATE automation_accounts SET enabled=0,sync_enabled=0 WHERE account_id=?', (account,))
+    return state
+
+
+def restore_admission_flags(root, state):
+    """Preserve original saved configuration once the donor backend is stopped."""
+    import sqlite3
+    from contextlib import closing
+    with closing(sqlite3.connect(root / 'data/email_agent.db', timeout=30)) as db, db:
+        db.execute('BEGIN IMMEDIATE')
+        for account, enabled, sync_enabled in state['flags']:
+            db.execute('UPDATE automation_accounts SET enabled=?,sync_enabled=? WHERE account_id=?',
+                       (enabled, sync_enabled, account))
+
+
 def native_processes(root):
     import psutil
     prefix = os.path.normcase(str(root)) + os.sep
@@ -73,6 +130,7 @@ def fence(root, operation):
             raise ValueError('Saved handoff receipt already exists; refusing overwrite')
         gate.replace(saved)
     make_private(saved)
+    drain = pause_admission(root, operation)
     deadline = time.monotonic() + 600
     while not stop_idle(backend, root):
         if time.monotonic() >= deadline:
@@ -83,7 +141,13 @@ def fence(root, operation):
         if time.monotonic() >= deadline:
             raise RuntimeError('Other donor jobs remain; startup fenced, no backup captured')
         time.sleep(3)
-    deadline = time.monotonic() + 30
+    restore_admission_flags(root, drain)
+    scheduler = psutil.Process(drain['scheduler_pid'])
+    if scheduler.create_time() != drain['scheduler_started']:
+        raise RuntimeError('Scheduler identity changed after drain')
+    scheduler.resume()
+    # The supervisor may already be in its bounded 60-second restart backoff.
+    deadline = time.monotonic() + 90
     while time.monotonic() < deadline:
         state = json.loads((runtime / 'host-status.json').read_text(encoding='utf-8'))
         if state.get('state') == 'waiting_for_verified_migration':

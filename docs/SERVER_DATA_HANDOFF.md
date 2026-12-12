@@ -5,19 +5,13 @@ agent before the restored data has been verified. Counts alone do not establish
 identity. The portable package additionally verifies every captured database and
 credential file by SHA-256; SQLite backup includes committed WAL pages.
 
-## Verified evidence, 12 December 2026
+## Keep real migration evidence private
 
-The operator's stopped-server read-only report showed one message per account,
-zero saved assignments/analyses, a synthetic-demo marker, and no account tokens.
-This server database cannot resume the native installation's real work.
-
-The native G: installation had 12,544 personal and 6,006 university messages.
-The canonical organization projection reported 3,716 / 12,627 organized personal
-messages and 4,322 / 6,006 university messages (discovered inventory contributes
-to the denominator). Both accounts' read and modify grant files were present.
-The published tag roots numbered seven for personal and thirteen for university.
-File presence does not prove Google still accepts the grants. No messages or secrets were printed.
-Counts are a live observation and will change until the donor is fenced.
+Store live audit output, mailbox counts, review IDs and checkpoint files in
+private runtime storage, outside Git. Check synthetic markers, both account
+grants, saved assignments and canonical progress before concluding that a server
+has real data. Synthetic tests do not establish a successful live migration.
+Token file presence does not prove Google still accepts a grant.
 
 ## 1. Stop the destination (Ubuntu server, any working directory)
 
@@ -43,9 +37,12 @@ $native = "$env:LOCALAPPDATA\Postmark\runtime"
 ```
 
 The command first checks storage/grants. It then renames the existing startup
-receipt so the Windows host cannot relaunch processing after reboot, waits for
-idle model/Gmail admission, stops only the verified owned backend, and waits for
-other runtime jobs to finish. A failure leaves the startup fence in place and
+receipt so the Windows host cannot relaunch processing after reboot, temporarily
+suspends only its verified scheduler, and drains new work using the existing
+account controls. Current model/Gmail operations can finish. It stops only the
+verified owned backend and waits for other runtime jobs to finish. Original
+account flags are restored before capture, preserving the server's configuration.
+The scheduler resumes behind the startup fence. A failure leaves the fence in place and
 retains recovery evidence. It never automatically resumes the donor. Do not
 restore its startup receipt while a destination worker is running.
 
@@ -118,6 +115,11 @@ preserved for rollback. Install the existing OAuth client in `storage/config`,
 preserve the server's auth/approval/dry-run configuration, and verify UID/GID
 ownership. Do not copy the donor's `.runtime` or enable its startup receipt.
 The server's stale `.synthetic-demo` marker must not survive replacing demo data.
+
+After a verified server handoff, the donor's `server-handoff.json` marker also
+blocks native startup even if an older startup receipt is accidentally restored.
+Rollback after the server has advanced requires a fresh consistent transfer of
+the server's latest state; never resume a stale donor database.
 
 Only after exact-state comparison, code compatibility, portable credentials and
 single-worker ownership are verified should the server become the active owner.
