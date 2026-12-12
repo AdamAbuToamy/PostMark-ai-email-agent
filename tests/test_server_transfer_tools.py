@@ -1,9 +1,12 @@
 import json
 import os
+from contextlib import closing
+import inspect
 from pathlib import Path
 import sqlite3
 import sys
 import tempfile
+import tarfile
 import unittest
 from unittest.mock import patch
 
@@ -27,7 +30,7 @@ class TransferEvidenceTests(unittest.TestCase):
             (root / 'data').mkdir()
             (root / 'tokens').mkdir()
             path = root / 'data/email_agent.db'
-            with sqlite3.connect(path) as db:
+            with closing(sqlite3.connect(path)) as db, db:
                 db.execute('CREATE TABLE messages(account_id TEXT, body TEXT)')
                 db.execute('INSERT INTO messages VALUES (?,?)', ('personal', 'SECRET MESSAGE'))
             (root / 'tokens/personal.json').write_text('SECRET TOKEN')
@@ -35,7 +38,7 @@ class TransferEvidenceTests(unittest.TestCase):
             self.assertEqual(result['databases']['email_agent.db']['tables']['messages']['accounts']['personal'], 1)
             self.assertTrue(result['tokens']['personal']['read'])
             self.assertNotIn('SECRET', json.dumps(result))
-            with sqlite3.connect(path) as db:
+            with closing(sqlite3.connect(path)) as db:
                 self.assertEqual(db.execute('SELECT body FROM messages').fetchone()[0], 'SECRET MESSAGE')
 
     def test_package_preserves_committed_wal_and_restores_to_new_path(self):
@@ -61,6 +64,13 @@ class TransferEvidenceTests(unittest.TestCase):
                     report = transfer.package(root, 'fixture-transfer', receipt)
                 self.assertTrue(report['donor_fenced'])
                 self.assertFalse(report['destination_started'])
+                with tarfile.open(report['archive']) as archive:
+                    self.assertIn('backup/manifest.json', archive.getnames())
+                    self.assertEqual(len([m for m in archive.getmembers()
+                        if m.isfile() and m.name.startswith('backup/databases/')]), 6)
+                if 'filter' not in inspect.signature(tarfile.TarFile.extractall).parameters:
+                    # Native Python 3.11 exports only; Linux container Python restores.
+                    return
                 destination = root / 'destination'
                 destination.mkdir()
                 import io
@@ -70,7 +80,7 @@ class TransferEvidenceTests(unittest.TestCase):
                     restore(destination, Path(report['archive']))
                 staged = Path(json.loads(output.getvalue())['staged_restore'])
                 for name in audit_tool.DATABASES:
-                    with sqlite3.connect(staged / 'data' / name) as restored:
+                    with closing(sqlite3.connect(staged / 'data' / name)) as restored:
                         self.assertEqual(restored.execute('SELECT value FROM marker').fetchone()[0], 'completed-work')
                 self.assertFalse((destination / 'data').exists())
             finally:
