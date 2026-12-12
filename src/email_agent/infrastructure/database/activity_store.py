@@ -57,12 +57,12 @@ class SQLiteActivityStore:
             if not info["policy"]:scope,args="1",[]
             if include_mail:runtime['mail_activity']=self.mail_activity(db,account,now,{r['id'] for r in runtime['active']})
             if light:
-                completed=db.execute("SELECT COUNT(*),MAX(finished_at) FROM hybrid_attempts a WHERE account_id=? AND status='done' AND task_key NOT LIKE 'qual:%' AND task_key NOT LIKE 'probe:%' AND task_key NOT LIKE 'eval:%' AND created_at>=? AND ("+scope+")",(account,now-3600,*args)).fetchone()
+                completed=db.execute("SELECT COUNT(*),MAX(finished_at) FROM hybrid_attempts a WHERE account_id=? AND +status='done' AND task_key NOT LIKE 'qual:%' AND task_key NOT LIKE 'probe:%' AND task_key NOT LIKE 'eval:%' AND created_at>=? AND ("+scope+")",(account,now-3600,*args)).fetchone()
                 return dict(runtime,completed_1h=completed[0],last_successful_inference=completed[1],refreshed_at=time.time())
             attempts=db.execute("SELECT id,provider,model,status,created_at,finished_at,seconds,usage,error,task_key FROM hybrid_attempts a WHERE account_id=? AND task_key NOT LIKE 'qual:%' AND task_key NOT LIKE 'probe:%' AND task_key NOT LIKE 'eval:%' AND ("+scope+") ORDER BY id DESC LIMIT 25",(account,*args)).fetchall()
             events=db.execute("SELECT event,detail FROM hybrid_events WHERE account_id=? AND event IN ('inference_finished','organization_verified') ORDER BY id DESC LIMIT 200",(account,)).fetchall()
-            completed=db.execute("SELECT COUNT(*),MAX(created_at) FROM hybrid_attempts a WHERE account_id=? AND status='done' AND task_key NOT LIKE 'qual:%' AND task_key NOT LIKE 'probe:%' AND task_key NOT LIKE 'eval:%' AND created_at>=? AND ("+scope+")",(account,now-3600,*args)).fetchone()
-            last=db.execute("SELECT id,created_at,finished_at FROM hybrid_attempts a WHERE account_id=? AND status='done' AND task_key NOT LIKE 'qual:%' AND task_key NOT LIKE 'probe:%' AND task_key NOT LIKE 'eval:%' AND ("+scope+") ORDER BY id DESC LIMIT 1",(account,*args)).fetchone()
+            completed=db.execute("SELECT COUNT(*),MAX(created_at) FROM hybrid_attempts a WHERE account_id=? AND +status='done' AND task_key NOT LIKE 'qual:%' AND task_key NOT LIKE 'probe:%' AND task_key NOT LIKE 'eval:%' AND created_at>=? AND ("+scope+")",(account,now-3600,*args)).fetchone()
+            last=db.execute("SELECT id,created_at,finished_at FROM hybrid_attempts a WHERE account_id=? AND +status='done' AND task_key NOT LIKE 'qual:%' AND task_key NOT LIKE 'probe:%' AND task_key NOT LIKE 'eval:%' AND ("+scope+") ORDER BY id DESC LIMIT 1",(account,*args)).fetchone()
         finish={};verified={}
         for e in events:
             d=json.loads(e['detail']);target=finish if e['event']=='inference_finished' else verified

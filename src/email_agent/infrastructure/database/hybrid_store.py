@@ -105,6 +105,8 @@ class SQLiteHybridStore(ProviderAuthorization):
             db.execute('INSERT OR IGNORE INTO hybrid_versions VALUES(13)')
             db.execute('CREATE INDEX IF NOT EXISTS hybrid_message_activity_window ON hybrid_events(account_id,created_at) WHERE message_id IS NOT NULL')
             db.execute('INSERT OR IGNORE INTO hybrid_versions VALUES(14)')
+            from email_agent.infrastructure.database.activity_read_indexes import ensure_activity_read_indexes
+            ensure_activity_read_indexes(db)
 
             db.execute('INSERT OR IGNORE INTO hybrid_versions VALUES(10)')
             if not db.execute('SELECT 1 FROM hybrid_versions WHERE version=11').fetchone():
@@ -496,7 +498,8 @@ class SQLiteHybridStore(ProviderAuthorization):
             # The fixed trailing ':' makes this binary range exactly the same
             # prefix match while using the existing task-key unique index.
             upper=prefix[:-1]+';'
-            row=db.execute("SELECT a.*,r.response FROM hybrid_attempts a JOIN hybrid_responses r ON r.attempt_id=a.id WHERE a.account_id=? AND a.provider=? AND a.model=? AND a.task_key COLLATE BINARY>=? AND a.task_key COLLATE BINARY<? AND a.status='done' ORDER BY a.id DESC LIMIT 1",(account,model.provider,model.model,prefix,upper)).fetchone()
+            # Do not let a broad status index defeat the selective task-key range.
+            row=db.execute("SELECT a.*,r.response FROM hybrid_attempts a JOIN hybrid_responses r ON r.attempt_id=a.id WHERE a.account_id=? AND a.provider=? AND a.model=? AND a.task_key COLLATE BINARY>=? AND a.task_key COLLATE BINARY<? AND +a.status='done' ORDER BY a.id DESC LIMIT 1",(account,model.provider,model.model,prefix,upper)).fetchone()
             return InferenceResult(row['response'],model.provider,model.model,json.loads(row['usage'] or '{}'),row['seconds'] or 0) if row else None
 
     def replay_candidates(self,account):

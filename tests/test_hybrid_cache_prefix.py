@@ -39,6 +39,8 @@ class HybridCachePrefixTests(unittest.TestCase):
 
     def test_cache_miss_does_not_scan_unrelated_history(self):
         for n in range(300):self.add(n+1,f'old-{n}:model:fp:credential:1','cached')
+        with self.store.connect() as d:
+            d.execute('CREATE INDEX hybrid_active_attempt ON hybrid_attempts(status)')
         original=self.store.connect
         @contextmanager
         def bounded():
