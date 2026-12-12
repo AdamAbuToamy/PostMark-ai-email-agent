@@ -14,8 +14,9 @@ This server database cannot resume the native installation's real work.
 The native G: installation had 12,544 personal and 6,006 university messages.
 The canonical organization projection reported 3,716 / 12,627 organized personal
 messages and 4,322 / 6,006 university messages (discovered inventory contributes
-to the denominator). Both accounts' read and modify grant files were present;
-this does not prove Google still accepts them. No messages or secrets were printed.
+to the denominator). Both accounts' read and modify grant files were present.
+The published tag roots numbered seven for personal and thirteen for university.
+File presence does not prove Google still accepts the grants. No messages or secrets were printed.
 Counts are a live observation and will change until the donor is fenced.
 
 ## 1. Stop the destination (Ubuntu server, any working directory)

@@ -33,10 +33,15 @@ class TransferEvidenceTests(unittest.TestCase):
             with closing(sqlite3.connect(path)) as db, db:
                 db.execute('CREATE TABLE messages(account_id TEXT, body TEXT)')
                 db.execute('INSERT INTO messages VALUES (?,?)', ('personal', 'SECRET MESSAGE'))
+                db.execute('INSERT INTO messages VALUES (?,?)', ('SECRET ACCOUNT', 'SECRET BODY'))
+                db.execute('CREATE TABLE tag_concepts(account_id TEXT, kind TEXT, state TEXT)')
+                db.execute('INSERT INTO tag_concepts VALUES (?,?,?)', ('personal', 'root', 'published'))
             (root / 'tokens/personal.json').write_text('SECRET TOKEN')
             result = audit_tool.audit(root)
             self.assertEqual(result['databases']['email_agent.db']['tables']['messages']['accounts']['personal'], 1)
             self.assertTrue(result['tokens']['personal']['read'])
+            self.assertEqual(result['databases']['email_agent.db']['tables']['tag_concepts']['published_roots'],
+                             {'personal': 1, 'university': 0})
             self.assertNotIn('SECRET', json.dumps(result))
             with closing(sqlite3.connect(path)) as db:
                 self.assertEqual(db.execute('SELECT body FROM messages').fetchone()[0], 'SECRET MESSAGE')

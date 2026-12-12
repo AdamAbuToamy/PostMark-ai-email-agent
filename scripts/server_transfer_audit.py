@@ -45,6 +45,10 @@ def audit(root):
                     # Only known account identifiers leave the database; never arbitrary mail data.
                     item['accounts'] = {a: db.execute('SELECT COUNT(*) FROM "' + table +
                         '" WHERE account_id=?', (a,)).fetchone()[0] for a in ('personal', 'university')}
+                if table == 'tag_concepts' and {'account_id', 'kind', 'state'} <= columns:
+                    item['published_roots'] = {a: db.execute(
+                        'SELECT COUNT(*) FROM tag_concepts WHERE account_id=? AND kind=? AND state=?',
+                        (a, 'root', 'published')).fetchone()[0] for a in ('personal', 'university')}
                 report['tables'][table] = item
             if name == 'email_agent.db' and 'tag_analyses' in tables:
                 # Existing canonical projection, without constructors/migrations/network access.
