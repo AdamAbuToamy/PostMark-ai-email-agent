@@ -1,3 +1,4 @@
+import { appFetch as fetch, appURL } from '../deployment.ts'
 import { readJson } from './safeRead'
 import { mailboxCacheGeneration, saveMailboxSnapshot, invalidateMailboxSnapshots } from './mailboxCache'
 export type AccountId = 'personal' | 'university'
@@ -89,5 +90,5 @@ export async function getEmailContent(
 }
 
 export function attachmentURL(account: AccountId, message: string, part: string, inline = false) {
-  return `/api/messages/${account}/${encodeURIComponent(message)}/attachments/${encodeURIComponent(part)}${inline ? '?inline=true' : ''}`
+  return appURL(`/api/messages/${account}/${encodeURIComponent(message)}/attachments/${encodeURIComponent(part)}${inline ? '?inline=true' : ''}`)
 }

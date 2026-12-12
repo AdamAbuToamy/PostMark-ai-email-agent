@@ -1,3 +1,4 @@
+import { appFetch as fetch } from '../deployment.ts'
 import { mailboxCacheGeneration, saveMailboxSnapshot, invalidateMailboxSnapshots } from './mailboxCache'
 import { readJson } from './safeRead'
 import { chatSessionHeaders } from './chatSession'

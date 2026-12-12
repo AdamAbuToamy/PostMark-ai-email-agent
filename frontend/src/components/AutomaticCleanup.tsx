@@ -1,3 +1,4 @@
+import { appURL } from '../deployment.ts'
 import {Inspector} from './Inspector'
 import {useEffect,useState} from 'react'
 import type {AccountId,EmailMessage} from '../api/emails'
@@ -30,6 +31,6 @@ export function AutomaticCleanup({account,onAccountChange,onChanged,compact=fals
   <div className="pm-organization-toggle"><strong>Include existing Inbox</strong><button role="switch" aria-label="Include existing Inbox" aria-checked={!!data.policy.include_existing} className="pm-switch" disabled={busy} onClick={()=>void save(data.policy.enabled,data.policy.mode,!data.policy.include_existing)}>{data.policy.include_existing?'On':'Off'}</button></div>
   {!data.gmail_modify&&<span role="status" className="pm-status-pill">Read only</span>}{data.policy.paused_reason&&<p role="status">{data.policy.paused_reason}</p>}
   <Inspector><summary>Protected senders · {data.policy.exclusions.length}</summary><label className="v5-field-label">Sender addresses<textarea aria-label="Protected cleanup senders" rows={3} maxLength={12000} value={exclusions} onChange={e=>setExclusions(e.target.value)}/></label><button className="v5-small-button" disabled={busy} onClick={()=>void save(data.policy.enabled,data.policy.mode,!!data.policy.include_existing,[...new Set(exclusions.split(/[\n,]+/).map(v=>v.trim().toLowerCase()).filter(Boolean))])}>Save cleanup preferences</button></Inspector>
-  <a className="v5-small-button" href={`/cleanup-review?account=${account}`}>Open Clean</a>
+  <a className="v5-small-button" href={appURL(`/cleanup-review?account=${account}`)}>Open Clean</a>
  </>}{error&&<p role="alert">{error}</p>}</section>
 }

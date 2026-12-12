@@ -1,3 +1,4 @@
+import { appURL } from '../deployment.ts'
 import { lastMailboxSnapshot } from '../api/mailboxCache'
 import {SectionNavigation} from './SectionNavigation'
 import {ManualSection} from './ManualSection'
@@ -122,11 +123,11 @@ export function LocalCategory({ account, categoryId, title, onOpen, onAccountCha
   }
   return <section className="v5-mail-section v5-category-mailbox" aria-label={`${title} mailbox`}>
     <div className="v5-section-header"><div><h2>Your messages</h2><span>{data ? `${data.counts.all} messages` : 'Loading…'}</span></div><AccountSelect account={account} onChange={onAccountChange} /></div>
-    {parentSection && <nav className="pm-parent-navigation" aria-label="Parent section"><a className="v5-small-button pm-parent-link" href={`/categories/${encodeURIComponent(parentSection.id)}?account=${account}`}><ArrowLeft size={16} aria-hidden="true" /><span>Back to {parentSection.name}</span></a></nav>}
+    {parentSection && <nav className="pm-parent-navigation" aria-label="Parent section"><a className="v5-small-button pm-parent-link" href={appURL(`/categories/${encodeURIComponent(parentSection.id)}?account=${account}`)}><ArrowLeft size={16} aria-hidden="true" /><span>Back to {parentSection.name}</span></a></nav>}
     {!treeNavigation && <DomainRecordsPanel key={account+'-'+categoryId} account={account} category={categoryId}/>}
     {categoryId==='other'&&otherProgress&&<OtherProcessing progress={otherProgress} title={title==='Inbox'?'Awaiting organization':undefined}/>}
     <div className="v5-mailbox-toolbar">
-      {categoryId === 'promotions' && <a className="v5-small-button" href={`/subscriptions?account=${account}`}>Manage subscriptions</a>}
+      {categoryId === 'promotions' && <a className="v5-small-button" href={appURL(`/subscriptions?account=${account}`)}>Manage subscriptions</a>}
       <div className="v5-mailbox-tabs" role="group" aria-label="Message status">{(['new', 'done', 'all'] as const).map(value => <button key={value} aria-pressed={tab === value} className={tab === value ? 'active' : ''} onClick={() => { setTab(value); setSelection([]); setOffset(0) }}>
         {value === 'new' ? 'New' : value === 'done' ? 'Done' : 'All'}<span>{data?.counts[value] ?? '—'}</span>
       </button>)}</div>

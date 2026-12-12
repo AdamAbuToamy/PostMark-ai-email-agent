@@ -1,3 +1,4 @@
+import { appFetch as fetch } from '../deployment.ts'
 import {Inspector} from './Inspector'
 import { useEffect, useState } from 'react'
 import { ChevronDown, Sparkles } from 'lucide-react'

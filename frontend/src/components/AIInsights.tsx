@@ -1,3 +1,4 @@
+import { appFetch as fetch } from '../deployment.ts'
 import { useState } from 'react'
 import { Sparkles, RefreshCw } from 'lucide-react'
 import type { AccountId, EmailMessage } from '../api/emails'

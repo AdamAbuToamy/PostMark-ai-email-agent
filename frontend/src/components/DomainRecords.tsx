@@ -1,3 +1,4 @@
+import { appURL } from '../deployment.ts'
 import {Inspector} from './Inspector'
 import {useEffect,useState} from 'react'
 import type {AccountId} from '../api/emails'
@@ -15,7 +16,7 @@ export function DomainRecordsPanel({account,category}:{account:AccountId;categor
   {error&&<p role="alert">{error}</p>}{open&&!rows.length&&<p className="v5-actions-note">No evidenced records available yet. Missing values remain unknown.</p>}
   {open&&rows.map(row=><article key={row.id} className="pm-section-proposal"><dl className="pm-record-fields">{Object.entries(row.fields).map(([key,value])=><div key={key}><dt>{labels[key]??key}</dt><dd dir="auto">{value??'Unknown'}{row.manual_fields.includes(key)&&' · manual'}</dd></div>)}</dl>
    {kind!=='academic'&&<label>Set manual status <select aria-label={`Status for record ${row.id}`} disabled={busy} value="" onChange={e=>void status(row,e.target.value)}><option value="">Choose…</option>{(kind==='bill'?['unknown','paid','unpaid','overdue']:['unknown','applied','interview','offer','rejected','accepted']).map(s=><option key={s}>{s}</option>)}</select></label>}
-   <Inspector><summary>Sources · {row.sources.length}</summary>{row.sources.slice(-5).map(s=><a className="pm-section-evidence-link" key={s.message_id} href={`/inbox?account=${account}&message=${s.message_id}`}>Source message · {s.provider??'local'}</a>)}</Inspector></article>)}
+   <Inspector><summary>Sources · {row.sources.length}</summary>{row.sources.slice(-5).map(s=><a className="pm-section-evidence-link" key={s.message_id} href={appURL(`/inbox?account=${account}&message=${s.message_id}`)}>Source message · {s.provider??'local'}</a>)}</Inspector></article>)}
   {kind==='academic'&&<CourseAlias account={account} onChanged={()=>setRevision(v=>v+1)}/>}
  </Inspector>
 }

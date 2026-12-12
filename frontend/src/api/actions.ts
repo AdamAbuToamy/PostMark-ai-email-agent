@@ -1,3 +1,4 @@
+import { appFetch as fetch } from '../deployment.ts'
 import { invalidateMailboxSnapshots } from './mailboxCache'
 import { chatSessionHeaders } from './chatSession'
 import type { AccountId } from './emails'

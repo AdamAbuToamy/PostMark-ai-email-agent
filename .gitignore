@@ -94,3 +94,4 @@ backups/qualification-*/
 
 # Local static-analysis state
 .desloppify/
+/compose.override.yaml

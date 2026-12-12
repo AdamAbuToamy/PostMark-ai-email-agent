@@ -130,6 +130,9 @@ def run(root,port):
             # A duplicate launcher must not undo a migration's admission drain.
             resume_storage_drain(root)
             while True:
+                if (maintenance/'server-handoff.json').exists():
+                    report(maintenance/'host-status.json',dict(state='server_handoff',at=time.time()))
+                    time.sleep(5);continue
                 marker=maintenance/'migration-ready.json'
                 if not marker.exists():
                     report(maintenance/'host-status.json',dict(state='waiting_for_verified_migration',at=time.time()));time.sleep(5);continue

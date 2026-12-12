@@ -1,3 +1,4 @@
+import { appFetch as fetch } from '../deployment.ts'
 import { lastMailboxSnapshot, invalidateMailboxSnapshots } from '../api/mailboxCache'
 import { useEffect, useState } from 'react'
 import { Check, ChevronRight, FolderOpen, Lightbulb, RefreshCw, X } from 'lucide-react'
